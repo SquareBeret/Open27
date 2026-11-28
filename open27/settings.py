@@ -55,6 +55,23 @@ class Settings:
         self._save(data)
         return data["token"]
 
+    def confirm(self, device_id: str, capability: str, works: bool, firmware: str = "") -> None:
+        """Record the user's answer to "did it work?" for one capability on one device."""
+        import time
+
+        data = self._load()
+        data.setdefault("confirmations", {}).setdefault(device_id, {})[capability] = {
+            "works": bool(works), "firmware": firmware, "at": int(time.time())}
+        self._save(data)
+
+    def confirmations(self, device_id: str) -> dict[str, dict[str, Any]]:
+        return self._load().get("confirmations", {}).get(device_id, {})
+
+    def forget_device(self, device_id: str) -> None:
+        data = self._load()
+        if data.get("confirmations", {}).pop(device_id, None) is not None:
+            self._save(data)
+
     @property
     def mode(self) -> str:
         return self._load().get("mode", "body")

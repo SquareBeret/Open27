@@ -229,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("device", nargs="?")
     p = sub.add_parser("test", help="run a safe check (default: tone)")
     p.add_argument("device", nargs="?")
-    p.add_argument("--check", choices=["tone", "roundtrip", "lights", "animate"])
+    p.add_argument("--check", choices=["tone", "roundtrip", "lights", "animate", "screen", "expression"])
     p = sub.add_parser("mode", help="show or set the mode")
     p.add_argument("mode", nargs="?", choices=["body", "provider"])
     p = sub.add_parser("unpair", help="forget a device")

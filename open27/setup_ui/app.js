@@ -32,7 +32,7 @@
     { key: "find", title: "Find your device", sub: "On this network" },
     { key: "pair", title: "Pair", sub: "Code on the screen" },
     { key: "check", title: "Check what works", sub: "Capability report" },
-    { key: "mode", title: "Choose a mode", sub: "Body or provider" },
+    { key: "mode", title: "Choose a mode", sub: "Who does the thinking" },
     { key: "brain", title: "Connect your brain", sub: "Your models" },
     { key: "test", title: "Test", sub: "Hear, see, light up" }
   ];
@@ -41,7 +41,7 @@
   var data = {
     found: [], scanned: false, selected: null, pairingId: null, deviceId: null, device: null,
     capabilities: null, service: { address: "http://127.0.0.1:2727", mode: "body" },
-    results: {}, events: [], busy: "", error: "", note: ""
+    results: {}, answers: {}, events: [], busy: "", error: "", note: ""
   };
 
   function esc(value) {
@@ -73,6 +73,12 @@
       status: verified.indexOf(id) >= 0 ? "verified" : unsupported.indexOf(id) >= 0 ? "unsupported" : "documented_untested" };
   });
 
+  var MOCK_CONFIRMS = { tone: ["voice.playback"], roundtrip: ["voice.capture", "voice.playback"], lights: ["lights.switch"],
+                        animate: ["animation.preview"], screen: ["screen.power"], expression: ["expression.test"] };
+  // Which check can try out each capability (the "Try it" buttons on the Check step).
+  var TRY = { "voice.playback": "tone", "voice.capture": "roundtrip", "lights.switch": "lights",
+              "animation.preview": "animate", "screen.power": "screen", "expression.test": "expression" };
+
   var backend = LIVE ? {
     service: function () { return api("GET", "/v1/service"); },
     devices: function () { return api("GET", "/v1/devices").then(function (r) { return r.devices; }); },
@@ -84,6 +90,7 @@
     setMode: function (mode) { return api("PUT", "/v1/settings", { mode: mode }); },
     check: function (id, name) { return api("POST", "/v1/devices/" + id + "/checks/" + name); },
     unpair: function (id) { return api("DELETE", "/v1/devices/" + id); },
+    recordWorks: function (id, caps, works) { return api("POST", "/v1/devices/" + id + "/confirmations", { capabilities: caps, works: works }); },
     stop: function () { return api("POST", "/v1/shutdown"); }
   } : {
     service: function () { return wait(50, { address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }); },
@@ -94,7 +101,11 @@
     confirm: function () { return wait(500, { device_id: "mock-device", name: "CODIE", host: "192.168.1.42", port: 8081, firmware: "261125204" }); },
     capabilities: function () { return wait(300, MOCK_CAPS); },
     setMode: function (mode) { return mode === "provider" ? Promise.reject(new Error("Provider mode arrives in a later release")) : wait(100, { mode: mode }); },
-    check: function () { return wait(900, { state: "completed" }); },
+    check: function (id, name) { return wait(900, { state: "completed", confirms: MOCK_CONFIRMS[name] || [] }); },
+    recordWorks: function (id, caps, works) {
+      if (works) MOCK_CAPS.forEach(function (c) { if (caps.indexOf(c.id) >= 0) { c.status = "verified"; c.confirmed_here = true; } });
+      return wait(150, { recorded: caps });
+    },
     unpair: function () { return wait(200, { removed: true }); },
     stop: function () { return wait(200, { stopping: true }); }
   };
@@ -134,20 +145,42 @@
       '<button class="btn primary" data-act="next" type="button"' + (disabled || data.busy ? " disabled" : "") + ">" + nextLabel + "</button></div>";
   }
 
+  // "Run" button and "Did it work?" question, shared by the Check and Test steps.
+  function tryButton(check, label) {
+    var r = data.results[check];
+    return '<button class="btn ghost" type="button" data-check="' + check + '" style="min-height:32px;padding:0 12px"' +
+      (r === "running" ? " disabled" : "") + ">" + (r === "running" ? "Running…" : label || "Try it") + "</button>";
+  }
+  function verdict(check) {
+    var r = data.results[check];
+    if (!r || r === "running") return "";
+    if (r.state !== "completed") return '<span class="result fail">' + esc(r.error ? r.error.message : r.state) + "</span>";
+    if (data.answers[check] === true) return '<span class="result ok">Confirmed</span>';
+    if (data.answers[check] === false) return '<span class="result fail">Noted: didn\'t work</span>';
+    return '<span class="row" style="gap:6px"><span class="muted" style="font-size:12.5px">Did it work?</span>' +
+      '<button class="btn ghost" type="button" data-answer="yes" data-check="' + check + '" style="min-height:30px;padding:0 10px">Yes</button>' +
+      '<button class="btn ghost" type="button" data-answer="no" data-check="' + check + '" style="min-height:30px;padding:0 10px">No</button></span>';
+  }
+
   function hexIcon(path) {
     return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + path + "</svg>";
   }
 
   var VIEWS = {
     find: function () {
+      var several = data.found.length > 1;
       var list = data.found.map(function (d, i) {
         var chosen = data.selected === d;
-        return '<div class="panel sm' + (chosen ? " selected" : "") + '" data-select="' + i + '" role="button" tabindex="0" style="cursor:pointer"><div class="panel-body device-card">' +
+        // Only offer selection when there's a choice to make.
+        var attrs = several ? ' data-select="' + i + '" role="button" tabindex="0" aria-pressed="' + chosen + '" style="cursor:pointer"' : "";
+        var tag = d.paired_device_id ? '<span class="tag accent">Paired</span>' : '<span class="tag">Not paired</span>';
+        var actions = d.paired_device_id
+          ? '<button class="btn ghost" type="button" data-act="unpair-card" style="min-height:34px;padding:0 14px">Unpair</button>' : "";
+        return '<div class="panel sm' + (chosen ? " selected" : "") + '"' + attrs + '><div class="panel-body device-card" style="grid-template-columns:56px 1fr auto">' +
           '<span class="avatar">27</span><div><h3>' + esc(d.name || "CODIE") + '</h3><div class="kv"><span><b class="mono">' + esc(d.host) + ":" + esc(d.port) + "</b></span>" +
           (d.firmware ? "<span>Firmware <b>" + esc(d.firmware) + "</b></span>" : "") +
-          "<span>Logged in <b>" + (d.logged_in === false ? "no" : "yes") + "</b></span>" +
-          (d.paired_device_id ? '<span><b style="color:var(--accent)">Already paired</b></span>' : "") + "</div></div>" +
-          '<span class="tag' + (chosen ? " accent" : "") + '">' + (chosen ? "Selected" : "Select") + "</span></div></div>";
+          "<span>Logged in <b>" + (d.logged_in === false ? "no" : "yes") + "</b></span></div></div>" +
+          '<div class="row" style="justify-content:flex-end">' + tag + actions + "</div></div></div>";
       }).join("");
       var title = !data.scanned ? "Looking…" : data.found.length ? "Found " + data.found.length + " device" + (data.found.length > 1 ? "s" : "") : "No devices found";
       return header(0, "Find your device", "Open27 looks for CODE27 devices on your local network. Nothing leaves this network.") +
@@ -160,9 +193,18 @@
         '<div class="field"><label for="host">Address</label><input id="host" class="input mono" placeholder="192.168.1.42"></div>' +
         '<div class="field"><label for="port">Port</label><input id="port" class="input mono" value="8081"></div></div>' +
         '<div class="row" style="margin-top:12px"><button class="btn ghost" type="button" data-act="probe">Check address</button></div></details>' +
-        "</div></div>" + nav("Use this device", !data.selected);
+        "</div></div>" + nav(data.selected && data.selected.paired_device_id ? "Continue" : "Pair this device", !data.selected);
     },
     pair: function () {
+      if (data.selected && data.selected.paired_device_id && !data.pairingId) {
+        return header(1, "Already paired", "This computer and CODIE already trust each other, so there's nothing to do here.") +
+          messages() +
+          '<div class="panel"><div class="panel-body stack"><div class="notice ok"><span><b>Paired.</b> Open27 can talk to ' +
+          esc(data.selected.name || "CODIE") + " at " + esc(data.selected.host) + ".</span></div>" +
+          '<p class="muted" style="margin:0">Only pair again if CODIE stopped accepting this computer (for example after removing the app on the device).</p>' +
+          '<div class="row"><button class="btn ghost" type="button" data-act="repair">Pair again</button></div></div></div>' +
+          nav("Continue");
+      }
       var boxes = "";
       for (var i = 0; i < 6; i++) boxes += '<input inputmode="numeric" maxlength="1" autocomplete="one-time-code" aria-label="Digit ' + (i + 1) + '">';
       return header(1, "Pair with CODIE", "Your device is now showing a six-digit code. Type it below. It proves you're standing next to it.") +
@@ -174,23 +216,40 @@
         "</div></div>" + nav("Pair", !data.pairingId);
     },
     check: function () {
-      var groups = { voice: "Voice", expression: "Expression", screen: "Screen", movement: "Movement", system: "System" };
       var caps = data.capabilities || [];
-      var html = Object.keys(groups).map(function (g) {
-        var items = caps.filter(function (c) { return c.category === g; });
-        if (!items.length) return "";
-        return '<div class="cap-group"><h3>' + groups[g] + '</h3><div class="caps">' + items.map(function (c) {
-          var cls = STATUS_CLASS[c.status] || "untested";
-          var label = cls === "verified" ? "Verified" : cls === "untested" ? "Not yet tested" : "Not supported";
-          return '<div class="cap ' + cls + '" title="' + esc(c.notes || c.description || "") + '"><span class="badge" aria-hidden="true"></span><span><span class="name">' +
-            esc(CAP_NAMES[c.id] || c.description || c.id) + '</span><span class="state">' + label + "</span></span></div>";
-        }).join("") + "</div></div>";
-      }).join("");
-      return header(2, "Check what works", "Everything Open27 can do with this device, and how sure we are. Only verified features are switched on by default.") +
+      if (!caps.length) {
+        return header(2, "Check what works", "Reading what this CODIE can do…") + messages() +
+          '<div class="panel"><div class="panel-body"><p class="muted" style="margin:0">Reading the capability report…</p></div></div>' + nav("Continue", true);
+      }
+      var ready = caps.filter(function (c) { return c.status === "verified"; });
+      var unconfirmed = caps.filter(function (c) { return c.status === "documented_untested"; });
+      var unavailable = caps.filter(function (c) { return c.status === "unsupported"; });
+
+      function badge(c, extra) {
+        var cls = STATUS_CLASS[c.status] || "untested";
+        var state = c.confirmed_here ? "Confirmed on this device" : cls === "verified" ? "Ready" : cls === "untested" ? "Not confirmed yet" : "Not available";
+        return '<div class="cap ' + cls + '" title="' + esc(c.notes || "") + '"><span class="badge" aria-hidden="true"></span><span style="display:grid;gap:4px">' +
+          '<span class="name">' + esc(CAP_NAMES[c.id] || c.id) + '</span><span class="state">' + state + "</span>" +
+          '<span class="muted" style="font-size:12.5px;line-height:1.35">' + esc(c.description || "") + "</span>" + (extra || "") + "</span></div>";
+      }
+      function tryControls(c) {
+        var check = TRY[c.id];
+        if (!check) return '<span class="muted" style="font-size:12px">No quick test yet</span>';
+        return '<span class="row" style="gap:8px;margin-top:4px">' + tryButton(check) + verdict(check) + "</span>";
+      }
+      return header(2, "Check what works",
+        "This is what Open27 can do with your CODIE. Features marked “not confirmed yet” are in CODE27's documentation but haven't been checked on a real device. Try them here; your answers are remembered for this device.") +
         messages() +
-        '<div class="panel"><div class="panel-body stack">' +
-        '<div class="legend"><span><i style="background:var(--accent)"></i>Verified on real hardware</span><span><i style="background:var(--amber)"></i>In the spec, not yet tested</span><span><i style="background:var(--line-strong)"></i>Not supported</span></div>' +
-        (caps.length ? html : '<p class="muted">Reading the capability report…</p>') + "</div></div>" + nav("Continue", !caps.length);
+        '<div class="panel sm"><div class="panel-body row" style="gap:28px">' +
+        '<div class="stat"><span class="v">' + ready.length + '</span><span class="k">Ready</span></div>' +
+        '<div class="stat"><span class="v">' + unconfirmed.length + '</span><span class="k">Not confirmed yet</span></div>' +
+        '<div class="stat"><span class="v">' + unavailable.length + '</span><span class="k">Not available</span></div></div></div>' +
+        (ready.length ? '<div class="cap-group"><h3>Ready to use</h3><div class="caps">' + ready.map(function (c) { return badge(c); }).join("") + "</div></div>" : "") +
+        (unconfirmed.length ? '<div class="cap-group"><h3>Not confirmed yet: try them</h3><div class="caps">' +
+          unconfirmed.map(function (c) { return badge(c, tryControls(c)); }).join("") + "</div></div>" : "") +
+        (unavailable.length ? '<div class="cap-group"><h3>Not available</h3><p class="muted" style="margin:0 0 8px;font-size:13.5px">' +
+          unavailable.map(function (c) { return esc(CAP_NAMES[c.id] || c.id) + (c.notes ? " (" + esc(c.notes) + ")" : ""); }).join(" · ") + "</p></div>" : "") +
+        nav("Continue");
     },
     mode: function () {
       function card(key, title, icon, tag, points) {
@@ -198,12 +257,14 @@
           '<div class="row" style="justify-content:space-between"><span class="icon">' + icon + '</span><span class="tag' + (tag === "Recommended" ? " accent" : "") + '">' + tag + "</span></div>" +
           "<h2>" + title + "</h2><ul>" + points.map(function (p) { return "<li>" + p + "</li>"; }).join("") + "</ul></div></div>";
       }
-      return header(3, "Choose a mode", "How your own AI and CODIE work together. You can switch later.") + messages() +
+      return header(3, "Choose a mode", "Who does the thinking? Either way, nothing goes to CODE27's cloud AI. You can switch later.") + messages() +
         '<div class="grid-2" role="radiogroup" aria-label="Mode">' +
-        card("body", "Body mode", hexIcon('<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>'), "Recommended",
-          ["Your app listens, decides and speaks", "CODIE is the mic, speaker, screen and character", "Works with any host application"]) +
-        card("provider", "Provider mode", hexIcon('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/>'), "Coming soon",
-          ["CODIE runs its own conversation", "Every model call goes to your models", "Keeps its built-in lip sync and reactions"]) +
+        card("provider", "Your own AI model", hexIcon('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/>'), "Coming next",
+          ["CODIE works just as it does now: listening, talking, reacting, lip sync", "Only its brain changes: it uses an AI model you pick",
+           "A model on your own computer (like Ollama or LM Studio), or a service such as Grok or OpenAI", "No programming needed"]) +
+        card("body", "Your own app", hexIcon('<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>'), "For developers",
+          ["Your own program takes over completely", "It hears through CODIE's microphone, decides what to say, and speaks and moves through CODIE",
+           "For people building their own companion software"]) +
         "</div>" + nav("Continue");
     },
     brain: function () {
@@ -218,21 +279,19 @@
         "</div></div>" + nav("Continue");
     },
     test: function () {
-      function tile(title, desc, act) {
-        var r = data.results[act];
-        var label = !r ? "Not run" : r === "running" ? "Running…" : r.state === "completed" ? "Completed" : (r.state || "Failed");
-        var cls = !r || r === "running" ? "" : r.state === "completed" ? " ok" : " fail";
+      function tile(title, desc, check) {
+        var r = data.results[check];
+        var note = r && r.data && r.data.name ? "Played: " + r.data.name + (r.data.context ? " (" + r.data.context + ")" : "") : "";
         return '<div class="panel test-tile"><div class="panel-body"><h3>' + title + '</h3><p class="muted" style="margin:0;font-size:13.5px">' + desc + "</p>" +
-          '<div class="row" style="justify-content:space-between"><button class="btn ghost" type="button" data-check="' + act + '"' + (r === "running" ? " disabled" : "") + ">Run</button>" +
-          '<span class="result' + cls + '">' + esc(label) + "</span></div>" +
-          (r && r.error ? '<p class="muted" style="margin:0;font-size:12.5px">' + esc(r.error.message) + "</p>" : "") + "</div></div>";
+          '<div class="row" style="justify-content:space-between;gap:10px">' + tryButton(check, "Run") + verdict(check) + "</div>" +
+          (note ? '<p class="muted mono" style="margin:0;font-size:12px">' + esc(note) + "</p>" : "") + "</div></div>";
       }
-      return header(5, "Test it", "A few quick checks on the real device. Each one is safe and puts everything back afterwards.") + messages() +
+      return header(5, "Test it", "A few quick checks on the real device. Each one is safe and puts everything back afterwards. Tell us whether it worked; your answers fill in “Check what works”.") + messages() +
         '<div class="grid-2">' +
         tile("Play a tone", "A short, quiet tone through CODIE's speaker.", "tone") +
-        tile("Record and play back", "Records 3 seconds from CODIE's microphone, then plays it back. Say something after pressing Run.", "roundtrip") +
-        tile("Light up", "Previews a saved light pattern for a few seconds.", "lights") +
-        tile("Move", "Plays a short animation from the library.", "animate") +
+        tile("Record and play back", "Records 3 seconds from CODIE's microphone, then plays it back. Start talking right after pressing Run.", "roundtrip") +
+        tile("Blink the lights", "Switches CODIE's lights off for a moment, then back on.", "lights") +
+        tile("Move", "Plays a distinctive animation, like a dance or a spin.", "animate") +
         "</div>" + nav("Finish setup");
     }
   };
@@ -297,7 +356,7 @@
   function enter(step) {
     state.step = step; state.dashboard = false; data.error = ""; render();
     if (STEPS[step].key === "find" && !data.scanned) scan();
-    if (STEPS[step].key === "pair" && !data.pairingId && data.selected) startPairing().catch(function () {});
+    if (STEPS[step].key === "pair" && !data.pairingId && data.selected && !data.selected.paired_device_id) startPairing().catch(function () {});
     if (STEPS[step].key === "check" && !data.capabilities) loadCapabilities().catch(function () {});
   }
 
@@ -337,9 +396,19 @@
     if (pick) { data.selected = data.found[+pick.dataset.select]; data.pairingId = null; render(); return; }
     var modeCard = t.closest("[data-mode]");
     if (modeCard) { state.mode = modeCard.dataset.mode; render(); return; }
+    var answer = t.closest("[data-answer]");
+    if (answer) {
+      var which = answer.dataset.check, works = answer.dataset.answer === "yes", res = data.results[which];
+      data.answers[which] = works; render();
+      backend.recordWorks(data.deviceId, (res && res.confirms) || [], works).then(function () {
+        return backend.capabilities(data.deviceId);
+      }).then(function (caps) { data.capabilities = caps; render(); }, function (err) { data.error = err.message; render(); });
+      return;
+    }
     var checkBtn = t.closest("[data-check]");
     if (checkBtn) {
       var name = checkBtn.dataset.check;
+      delete data.answers[name];
       data.results[name] = "running"; render();
       backend.check(data.deviceId, name).then(function (r) { data.results[name] = r; render(); },
         function (err) { data.results[name] = { state: "failed", error: { message: err.message } }; render(); });
@@ -350,7 +419,19 @@
     var a = act.dataset.act;
     if (a === "back") enter(Math.max(0, state.step - 1));
     else if (a === "rescan") scan();
-    else if (a === "restart-pairing") startPairing().catch(function () {});
+    else if (a === "restart-pairing" || a === "repair") startPairing().catch(function () {});
+    else if (a === "unpair-card") {
+      var target = data.selected && data.selected.paired_device_id;
+      if (!target) return;
+      run("Unpairing", backend.unpair(target)).then(function () {
+        try { localStorage.removeItem("open27-setup-done"); } catch (err) {}
+        data.selected.paired_device_id = null;
+        data.deviceId = null; data.device = null; data.capabilities = null; data.pairingId = null;
+        data.results = {}; data.answers = {}; state.done = -1;
+        if (socket) { socket.onclose = null; socket.close(); socket = null; }
+        render();
+      }, function () {});
+    }
     else if (a === "probe") {
       var host = ($("#host").value || "").trim(), port = +($("#port").value || 8081);
       if (!host) { data.error = "Enter the device's address."; render(); return; }
@@ -385,15 +466,15 @@
     if (key === "find") {
       var paired = data.selected && data.selected.paired_device_id;
       state.done = Math.max(state.done, 0);
-      if (paired) {
-        data.deviceId = paired; data.device = data.selected; state.done = Math.max(state.done, 1);
-        data.capabilities = null; enter(2);
-      } else enter(1);
+      if (paired) { data.deviceId = paired; data.device = data.selected; data.capabilities = null; }
+      enter(1);
     } else if (key === "pair") {
+      if (!$("#code")) { state.done = Math.max(state.done, 1); enter(2); return; } // already paired
       var code = Array.prototype.map.call($("#code").children, function (i) { return i.value; }).join("");
       if (!/^\d{6}$/.test(code)) { data.error = "Type all six digits shown on CODIE."; render(); return; }
       run("Pairing", backend.confirm(data.pairingId, code)).then(function (device) {
         data.device = device; data.deviceId = device.device_id; data.pairingId = null;
+        if (data.selected) data.selected.paired_device_id = device.device_id;
         state.done = Math.max(state.done, 1); data.capabilities = null; enter(2);
       }, function () {});
     } else if (key === "mode") {

@@ -171,6 +171,35 @@ class DevicesTests(ServiceCase):
         self.assertEqual(self.http.post(f"/v1/devices/{device_id}/checks/tone", headers=self.auth).json()["state"], "completed")
         self.assertEqual(self.http.post(f"/v1/devices/{device_id}/checks/animate", headers=self.auth).json()["state"], "completed")
 
+    def test_confirmations_fill_in_the_capability_report_and_unpair_clears_them(self):
+        device_id = self.pair("codie-a.test")
+        caps = lambda: {c["id"]: c for c in self.http.get(f"/v1/devices/{device_id}/capabilities", headers=self.auth).json()["capabilities"]}
+        self.assertEqual(caps()["lights.switch"]["status"], "documented_untested")
+        check = self.http.post(f"/v1/devices/{device_id}/checks/lights", headers=self.auth).json()
+        self.assertEqual((check["state"], check["confirms"]), ("completed", ["lights.switch"]))
+        self.assertTrue(self.rig.by_id["dev-a"].lights["enabled"])  # blinked and restored
+        r = self.http.post(f"/v1/devices/{device_id}/confirmations", json={"capabilities": check["confirms"], "works": True}, headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        after = caps()["lights.switch"]
+        self.assertEqual((after["status"], after["confirmed_here"]), ("verified", True))
+        self.http.post(f"/v1/devices/{device_id}/confirmations", json={"capabilities": ["screen.power"], "works": False}, headers=self.auth)
+        self.assertEqual((caps()["screen.power"]["status"], caps()["screen.power"]["confirmed_here"]), ("documented_untested", False))
+        self.assertEqual(self.http.post(f"/v1/devices/{device_id}/confirmations", json={"capabilities": "x"}, headers=self.auth).status_code, 400)
+        self.http.delete(f"/v1/devices/{device_id}", headers=self.auth)
+        self.assertEqual(self.rig.settings.confirmations(device_id), {})
+
+    def test_new_checks(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id["dev-a"]
+        screen = self.http.post(f"/v1/devices/{device_id}/checks/screen", headers=self.auth).json()
+        self.assertEqual(screen["state"], "completed")
+        self.assertTrue(fake.screen_on)  # turned back on
+        animate = self.http.post(f"/v1/devices/{device_id}/checks/animate", headers=self.auth).json()
+        self.assertEqual(animate["data"]["context"], "dance_groove")  # distinctive beats plain "talk"
+        expression = self.http.post(f"/v1/devices/{device_id}/checks/expression", headers=self.auth).json()
+        self.assertEqual((expression["state"], expression["data"]["channel"]), ("completed", "happy"))
+        self.assertEqual(fake.expression_owner, "")
+
     def test_wrong_pairing_code_is_an_error(self):
         r = self.http.post("/v1/pairing", json={"host": "codie-a.test", "port": 8081}, headers=self.auth)
         pid = r.json()["pairing_id"]

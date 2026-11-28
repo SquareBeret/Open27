@@ -41,7 +41,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .. import __version__
 from ..credentials import CredentialStore, DeviceCredentials, friendly_name
-from ..diagnostics import run_check
+from ..diagnostics import CHECK_CAPABILITIES, run_check
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
@@ -247,11 +247,25 @@ def create_app(service: Service | None = None) -> Starlette:
     async def unpair(request: Request) -> Response:
         device_id = request.path_params["device_id"]
         await svc.forget(device_id)
+        svc.settings.forget_device(device_id)
         return JSONResponse({"removed": pairing.unpair(svc.store, device_id)})
 
     # ----- per device -----
     async def capabilities(request: Request) -> Response:
-        return JSONResponse(await svc.device(request.path_params["device_id"]).capabilities())
+        device_id = request.path_params["device_id"]
+        return JSONResponse(await svc.device(device_id).capabilities(svc.settings.confirmations(device_id)))
+
+    async def confirm(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        caps = body.get("capabilities")
+        if not isinstance(caps, list) or not caps or not all(isinstance(c, str) for c in caps):
+            raise errors.InvalidRequest("'capabilities' must be a list of capability IDs")
+        if not isinstance(body.get("works"), bool):
+            raise errors.InvalidRequest("'works' must be true or false")
+        for cap in caps:
+            svc.settings.confirm(device.device_id, cap, body["works"], device.credentials.version)
+        return JSONResponse({"recorded": caps, "works": body["works"]})
 
     async def command(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
@@ -275,7 +289,7 @@ def create_app(service: Service | None = None) -> Starlette:
                      "correlation_id": result.correlation_id,
                      "data": {"command": "check." + request.path_params["name"], "state": result.state, "error": result.error},
                      "at_ms": int(time.time() * 1000)})
-        return JSONResponse(result.to_dict())
+        return JSONResponse({**result.to_dict(), "confirms": CHECK_CAPABILITIES.get(request.path_params["name"], [])})
 
     # ----- events -----
     async def events(ws: WebSocket) -> None:
@@ -363,6 +377,7 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}/capabilities", guarded(capabilities)),
         Route("/v1/devices/{device_id}/commands", guarded(command), methods=["POST"]),
         Route("/v1/devices/{device_id}/checks/{name}", guarded(check), methods=["POST"]),
+        Route("/v1/devices/{device_id}/confirmations", guarded(confirm), methods=["POST"]),
         WebSocketRoute("/v1/events", events),
         Mount("/", StaticFiles(directory=UI_DIR), name="ui"),
     ]

@@ -48,24 +48,58 @@ async def _roundtrip(device: Device, cid: str) -> CommandResult:
 
 
 async def _lights(device: Device, cid: str) -> CommandResult:
-    projects = await device.body.light_projects()
-    if not projects:
-        state = await device.body.light_switch()
-        return CommandResult(cid, "completed", {"note": "No light projects saved; read the light switch instead", "switch": state})
-    await device.body.preview_light(projects[0]["id"], correlation_id=cid)
+    """Blink: lights off for 1.5 s, then back exactly as they were."""
+    original = await device.body.light_switch()
+    if original.get("enabled") is False:
+        await device.body.set_light_switch(enabled=True, correlation_id=cid)
+        await asyncio.sleep(1.5)
+        await device.body.set_light_switch(enabled=False, correlation_id=cid)
+    else:
+        await device.body.set_light_switch(enabled=False, correlation_id=cid)
+        try:
+            await asyncio.sleep(1.5)
+        finally:
+            await device.body.set_light_switch(enabled=True, correlation_id=cid)
+    return CommandResult(cid, "completed", {"note": "Lights switched off for 1.5 s, then restored"})
+
+
+async def _screen(device: Device, cid: str) -> CommandResult:
+    """Screen off for 2 s, then back on (only if it was on)."""
+    state = await device.body.screen()
+    if state.get("on") is False:
+        return CommandResult(cid, "failed", None, errors.Conflict("The screen is off; turn it on first").to_dict())
+    await device.body.set_screen(False, correlation_id=cid)
     try:
-        await asyncio.sleep(3)
+        await asyncio.sleep(2)
     finally:
-        await device.body.stop_light_preview(correlation_id=cid)
-    return CommandResult(cid, "completed", {"project": projects[0].get("name")})
+        await device.body.set_screen(True, correlation_id=cid)
+    return CommandResult(cid, "completed", {"note": "Screen off for 2 s, then back on"})
+
+
+# Contexts that stand out from the character's idle movement, best first.
+DISTINCTIVE = ("dance_groove", "spin", "wave", "greet", "happy", "excited", "talk")
 
 
 async def _animate(device: Device, cid: str) -> CommandResult:
-    talk = sorted(await device.body.find_animations(context="talk"), key=lambda e: e.get("duration_seconds") or 999)
-    if not talk:
-        return CommandResult(cid, "failed", None, errors.Unsupported("No 'talk' animations on this model").to_dict())
-    await device.body.preview_animation(talk[0]["animation_id"], correlation_id=cid)
-    return CommandResult(cid, "completed", {"animation_id": talk[0]["animation_id"], "name": talk[0].get("name")})
+    library = (await device.body.animation_library()).get("entries") or []
+    for context in DISTINCTIVE:
+        matches = [e for e in library if context in (e.get("contexts") or []) and (e.get("duration_seconds") or 0) <= 12]
+        if matches:
+            pick = sorted(matches, key=lambda e: e.get("duration_seconds") or 999)[0]
+            await device.body.preview_animation(pick["animation_id"], correlation_id=cid)
+            return CommandResult(cid, "completed", {"animation_id": pick["animation_id"], "name": pick.get("name"),
+                                                    "context": context, "seconds": pick.get("duration_seconds")})
+    return CommandResult(cid, "failed", None, errors.Unsupported("No suitable animation in this model's library").to_dict())
+
+
+async def _expression(device: Device, cid: str) -> CommandResult:
+    channels = ((await device.body.expression_bindings()).get("snapshot") or {}).get("channels") or []
+    supported = [c["key"] for c in channels if c.get("supported")]
+    if not supported:
+        return CommandResult(cid, "failed", None,
+                             errors.Unsupported("This character has no expression channels with bound morph targets").to_dict())
+    await device.body.test_expression(supported[0], 3, correlation_id=cid)
+    return CommandResult(cid, "completed", {"channel": supported[0]})
 
 
 CHECKS: dict[str, Callable[[Device, str], Awaitable[CommandResult]]] = {
@@ -73,6 +107,18 @@ CHECKS: dict[str, Callable[[Device, str], Awaitable[CommandResult]]] = {
     "roundtrip": _roundtrip,
     "lights": _lights,
     "animate": _animate,
+    "screen": _screen,
+    "expression": _expression,
+}
+
+# Which capabilities a successful check (plus the user's "yes, it worked") confirms.
+CHECK_CAPABILITIES: dict[str, list[str]] = {
+    "tone": ["voice.playback"],
+    "roundtrip": ["voice.capture", "voice.playback"],
+    "lights": ["lights.switch"],
+    "animate": ["animation.preview"],
+    "screen": ["screen.power"],
+    "expression": ["expression.test"],
 }
 
 

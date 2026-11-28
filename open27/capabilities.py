@@ -66,8 +66,13 @@ def load_verification() -> dict[str, Any]:
     return json.loads(text)
 
 
-async def capability_report(client: DeviceClient, *, verification: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build the capability report for the connected device (see HOST_CONTRACT.md)."""
+async def capability_report(client: DeviceClient, *, verification: dict[str, Any] | None = None,
+                            confirmations: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Build the capability report for the connected device (see HOST_CONTRACT.md).
+
+    ``confirmations`` are the user's own "did it work?" answers for this device: a
+    yes makes a capability ``verified`` with the note "Confirmed on this device".
+    """
     system = (await client.get("/data/user/system")).data or {}
     flags: dict[str, bool] = system.get("capabilities") or {}
     table = verification if verification is not None else load_verification()
@@ -82,8 +87,17 @@ async def capability_report(client: DeviceClient, *, verification: dict[str, Any
         if not device_supported:
             status = "unsupported"
         notes = "; ".join(n for n in (cap.notes, entry.get("notes", "")) if n)
-        report.append({"id": cap.id, "category": cap.category, "description": cap.description,
-                       "status": status, "device_supported": device_supported, "notes": notes})
+        local = (confirmations or {}).get(cap.id)
+        item = {"id": cap.id, "category": cap.category, "description": cap.description,
+                "status": status, "device_supported": device_supported, "notes": notes}
+        if local is not None and device_supported:
+            item["confirmed_here"] = bool(local.get("works"))
+            if local.get("works"):
+                item["status"] = "verified"
+                item["notes"] = "Confirmed on this device" + (f"; {notes}" if notes else "")
+            else:
+                item["notes"] = "Didn't work when tried on this device" + (f"; {notes}" if notes else "")
+        report.append(item)
     creds = client.credentials
     return {
         "device_id": creds.device_id if creds else "",

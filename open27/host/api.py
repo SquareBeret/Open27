@@ -110,8 +110,9 @@ class Device:
         await self.close()
 
     # ----- sense ---------------------------------------------------------
-    async def capabilities(self) -> dict[str, Any]:
-        return await capability_report(self.client)
+    async def capabilities(self, confirmations: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Capability report; ``confirmations`` are the user's own "did it work?" answers."""
+        return await capability_report(self.client, confirmations=confirmations)
 
     def events(self, topics: Iterable[str] = DEFAULT_TOPICS, **kwargs: Any) -> EventStream:
         """An event stream (async iterator). Pass ``on_recover`` to resync state after a reconnect."""
