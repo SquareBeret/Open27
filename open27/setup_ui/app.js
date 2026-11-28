@@ -83,7 +83,8 @@
     capabilities: function (id) { return api("GET", "/v1/devices/" + id + "/capabilities").then(function (r) { return r.capabilities; }); },
     setMode: function (mode) { return api("PUT", "/v1/settings", { mode: mode }); },
     check: function (id, name) { return api("POST", "/v1/devices/" + id + "/checks/" + name); },
-    unpair: function (id) { return api("DELETE", "/v1/devices/" + id); }
+    unpair: function (id) { return api("DELETE", "/v1/devices/" + id); },
+    stop: function () { return api("POST", "/v1/shutdown"); }
   } : {
     service: function () { return wait(50, { address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }); },
     devices: function () { return wait(50, []); },
@@ -94,7 +95,8 @@
     capabilities: function () { return wait(300, MOCK_CAPS); },
     setMode: function (mode) { return mode === "provider" ? Promise.reject(new Error("Provider mode arrives in a later release")) : wait(100, { mode: mode }); },
     check: function () { return wait(900, { state: "completed" }); },
-    unpair: function () { return wait(200, { removed: true }); }
+    unpair: function () { return wait(200, { removed: true }); },
+    stop: function () { return wait(200, { stopping: true }); }
   };
 
   function run(label, promise) {
@@ -250,7 +252,9 @@
       (data.events.length ? data.events.map(function (e) {
         return '<div class="row mono muted" style="gap:14px"><span class="tag">' + esc(e.time) + "</span>" + esc(e.text) + "</div>";
       }).join("") : '<p class="muted" style="margin:0">Waiting for events… talk to CODIE or run a test.</p>') +
-      '</div></div><div class="row"><button class="btn ghost" type="button" data-act="restart">Run setup again</button><button class="btn ghost" type="button" data-act="unpair">Unpair</button></div>';
+      '</div></div><div class="row" style="justify-content:space-between"><div class="row"><button class="btn ghost" type="button" data-act="restart">Run setup again</button>' +
+      '<button class="btn ghost" type="button" data-act="unpair">Unpair</button></div>' +
+      '<button class="btn ghost" type="button" data-act="stop" title="Stops the Open27 service on this computer">Stop Open27</button></div>';
   }
 
   function render() {
@@ -364,6 +368,14 @@
         try { localStorage.removeItem("open27-setup-done"); } catch (err) {}
         data.deviceId = null; data.device = null; data.capabilities = null; data.selected = null; data.pairingId = null;
         state.done = -1; if (socket) socket.close(); enter(0);
+      }, function () {});
+    } else if (a === "stop") {
+      run("Stopping Open27", backend.stop()).then(function () {
+        if (socket) { socket.onclose = null; socket.close(); }
+        view.innerHTML = '<div class="stack"><div><p class="eyebrow">Stopped</p><h1>Open27 has stopped</h1>' +
+          '<p class="lede">You can close this tab. Start it again with the Open27 shortcut, or <span class="mono">open27 serve --open</span>.</p></div></div>';
+        $("#device-status").className = "status-pill";
+        $(".txt", $("#device-status")).textContent = "Stopped";
       }, function () {});
     } else if (a === "next") next();
   });

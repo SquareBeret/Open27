@@ -13,7 +13,8 @@
     open27 test [DEVICE_ID] [CHECK] run safe checks (tone, roundtrip, lights, animate)
     open27 mode [body|provider]     show or set the mode
     open27 unpair DEVICE_ID         forget a device's credentials
-    open27 serve [--port N] [--lan] start the local service and setup page
+    open27 serve [--open] [--lan]   start the local service and setup page
+    open27 shortcut                 create a desktop shortcut (double-click to start)
     open27 token [--rotate]         show (or replace) the host token
 
 Exit code 0 on success, 1 on failure, 2 on bad usage.
@@ -190,11 +191,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
         from .host.server import serve
     except ImportError:
         return fail("The service needs the optional extra: pip install open27[serve]")
-    shown = "127.0.0.1" if not args.lan else "<this computer's address>"
-    ok(f"Open27 is running. Setup page: http://{shown}:{args.port}/")
+    import webbrowser
+
+    url = f"http://127.0.0.1:{args.port}/"
+    shown = url if not args.lan else f"http://<this computer's address>:{args.port}/"
+    ok(f"Open27 is running. Setup page: {shown}  (Ctrl+C or the dashboard's Stop button to stop)")
     if args.lan:
         warn("LAN mode: other computers can reach the service; they need the host token (open27 token).")
-    serve(port=args.port, lan=args.lan)
+    serve(port=args.port, lan=args.lan, on_ready=(lambda: webbrowser.open(url)) if args.open else None)
+    return 0
+
+
+def cmd_shortcut(args: argparse.Namespace) -> int:
+    from .shortcut import create_shortcut
+
+    try:
+        path = create_shortcut()
+    except Exception as exc:  # platform tools can fail in many ways; report plainly
+        return fail(f"Couldn't create the shortcut: {exc}")
+    ok(f"Shortcut created: {path}")
     return 0
 
 
@@ -222,13 +237,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="start the local service and setup page")
     p.add_argument("--port", type=int, default=2727)
     p.add_argument("--lan", action="store_true", help="allow other computers (token required)")
+    p.add_argument("--open", action="store_true", help="open the setup page in your browser")
+    sub.add_parser("shortcut", help="create a desktop shortcut that starts Open27")
     p = sub.add_parser("token", help="show the host token")
     p.add_argument("--rotate", action="store_true", help="replace it with a new one")
     return parser
 
 
 _ASYNC = {"discover": cmd_discover, "pair": cmd_pair, "devices": cmd_devices, "status": cmd_status, "test": cmd_test}
-_SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve}
+_SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve, "shortcut": cmd_shortcut}
 
 
 def main(argv: list[str] | None = None) -> int:

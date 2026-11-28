@@ -197,6 +197,34 @@ class EventsTests(ServiceCase):
                 ws.receive_text()
 
 
+class LauncherTests(ServiceCase):
+    def test_shutdown_endpoint_stops_the_service(self):
+        stopped = []
+        svc = self.app.state.service
+        self.assertEqual(self.http.post("/v1/shutdown", headers=self.auth).status_code, 404)  # not under serve()
+        svc.stop = lambda: stopped.append(True)
+        self.assertTrue(self.http.post("/v1/shutdown", headers=self.auth).json()["stopping"])
+        self.assertEqual(self.http.post("/v1/shutdown").status_code, 401)  # token required
+        import time
+        time.sleep(0.5)
+        self.assertEqual(stopped, [True])
+
+    def test_icon_is_a_valid_png_and_ico(self):
+        import struct
+        from open27.shortcut import icon_ico, icon_png
+        png = icon_png(64)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(struct.unpack(">II", png[16:24]), (64, 64))
+        ico = icon_ico(png)
+        self.assertEqual(struct.unpack("<HHH", ico[:6]), (0, 1, 1))
+        self.assertEqual(ico[22:], png)
+
+    def test_launcher_sees_no_service_on_a_free_port(self):
+        from open27 import launcher
+        self.assertIsNone(launcher._health(9))
+        self.assertFalse(launcher._port_busy(9))
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

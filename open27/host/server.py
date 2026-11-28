@@ -98,6 +98,7 @@ class Service:
         self.lan, self.bind, self.port = lan, bind, port
         self.devices: dict[str, Device] = {}
         self.pairings: dict[str, _Pairing] = {}
+        self.stop: Callable[[], None] | None = None  # set by serve(); lets the setup page stop the service
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def device(self, device_id: str) -> Device:
@@ -154,6 +155,12 @@ def create_app(service: Service | None = None) -> Starlette:
         return JSONResponse({"version": __version__, "contract": CONTRACT_VERSION, "mode": svc.settings.mode,
                              "address": f"http://{svc.bind}:{svc.port}", "lan": svc.lan,
                              "token_hint": svc.settings.token[:7] + "…" + svc.settings.token[-4:]})
+
+    async def shutdown(request: Request) -> Response:
+        if svc.stop is None:
+            raise errors.Unsupported("This service can't be stopped from here")
+        asyncio.get_running_loop().call_later(0.3, svc.stop)  # reply first, then stop
+        return JSONResponse({"stopping": True})
 
     async def put_settings(request: Request) -> Response:
         body = await _json(request)
@@ -345,6 +352,7 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/health", health),
         Route("/v1/service", guarded(service_info)),
         Route("/v1/settings", guarded(put_settings), methods=["PUT"]),
+        Route("/v1/shutdown", guarded(shutdown), methods=["POST"]),
         Route("/v1/devices", guarded(list_devices)),
         Route("/v1/discover", guarded(discover_devices), methods=["POST"]),
         Route("/v1/probe", guarded(probe_device), methods=["POST"]),
@@ -381,11 +389,23 @@ def create_app(service: Service | None = None) -> Starlette:
     return app
 
 
-def serve(*, host: str = "127.0.0.1", port: int = 2727, lan: bool = False, service: Service | None = None) -> None:
-    """Run the service until interrupted."""
+def serve(*, host: str = "127.0.0.1", port: int = 2727, lan: bool = False, service: Service | None = None,
+          on_ready: Callable[[], None] | None = None) -> None:
+    """Run the service until interrupted or stopped from the setup page. ``on_ready`` runs once it's listening."""
+    import threading
+
     import uvicorn
 
     if lan and host == "127.0.0.1":
         host = "0.0.0.0"
     svc = service or Service(lan=lan, bind=host, port=port)
-    uvicorn.run(create_app(svc), host=host, port=port, log_level="warning")
+    server = uvicorn.Server(uvicorn.Config(create_app(svc), host=host, port=port, log_level="warning"))
+    svc.stop = lambda: setattr(server, "should_exit", True)
+    if on_ready is not None:
+        def wait_then_call() -> None:
+            while not server.started and not server.should_exit:
+                time.sleep(0.05)
+            if server.started:
+                on_ready()
+        threading.Thread(target=wait_then_call, daemon=True).start()
+    server.run()
