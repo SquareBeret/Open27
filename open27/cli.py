@@ -4,27 +4,247 @@
 #
 # Copyright (c) 2026 Square Beret
 
-"""Command-line entry point.
+"""``open27`` command-line tool.
 
-Only ``--version`` exists for now. The full tool (discover, pair, status,
-test, mode, unpair, serve) arrives with stage 3 of the roadmap.
+    open27 discover                 find devices on this network
+    open27 pair HOST [--port N]     pair (asks for the code shown on the device)
+    open27 devices                  list paired devices and whether they're online
+    open27 status [DEVICE_ID]       connection and capability report
+    open27 test [DEVICE_ID] [CHECK] run safe checks (tone, roundtrip, lights, animate)
+    open27 mode [body|provider]     show or set the mode
+    open27 unpair DEVICE_ID         forget a device's credentials
+    open27 serve [--port N] [--lan] start the local service and setup page
+    open27 token [--rotate]         show (or replace) the host token
+
+Exit code 0 on success, 1 on failure, 2 on bad usage.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import os
 import sys
+from typing import Any
 
 from . import __version__
+from .credentials import CredentialStore, friendly_name
+from .transport import discovery, errors, pairing
+from .transport.client import DEFAULT_PORT, DeviceClient
+
+_COLOUR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _COLOUR else text
+
+
+def ok(text: str) -> None:
+    print(_c("⬢ ", "32") + text)
+
+
+def warn(text: str) -> None:
+    print(_c("⬡ ", "33") + text)
+
+
+def fail(text: str) -> int:
+    print(_c("⬡ ", "31") + text, file=sys.stderr)
+    return 1
+
+
+def _pick(store: CredentialStore, device_id: str | None):
+    paired = store.list()
+    if device_id:
+        paired = [c for c in paired if c.device_id.startswith(device_id)]
+    if not paired:
+        raise errors.Unauthorized("No paired device" + (f" matching {device_id}" if device_id else "") + ". Run: open27 pair HOST")
+    if len(paired) > 1:
+        raise errors.InvalidRequest("Several devices match; give a longer device ID")
+    return paired[0]
+
+
+async def cmd_discover(args: argparse.Namespace) -> int:
+    print("Looking for devices on this network…")
+    try:
+        found = await discovery.discover(timeout=args.timeout)
+    except errors.Unsupported as exc:
+        return fail(exc.message)
+    if not found:
+        warn("No devices found. On Windows, allow Python through the firewall on private networks, "
+             "or pair by address: open27 pair HOST")
+        return 1
+    for d in found:
+        ok(f"{friendly_name(d.properties.get('name', d.name))}  {d.host}:{d.port}  firmware {d.properties.get('version', '?')}"
+           f"  logged in: {d.logged_in}")
+    return 0
+
+
+async def cmd_pair(args: argparse.Namespace) -> int:
+    store = CredentialStore()
+    async with DeviceClient(args.host, args.port) as client:
+        try:
+            await client.ping()
+        except errors.Open27Error:
+            return fail(f"Nothing answered at {args.host}:{args.port}. Check the address and that the device's HTTP API is on.")
+        challenge = await pairing.request_pairing(client)
+        print("The device is showing a six-digit code (accept its Workshop terms first if asked).")
+        code = args.code or input("Code: ")
+        try:
+            creds = await pairing.confirm_pairing(client, challenge, code, scope=args.scope)
+        except errors.Open27Error as exc:
+            with contextlib.suppress(errors.Open27Error):
+                await pairing.cancel_pairing(client, challenge)
+            return fail(f"Pairing failed: {exc.message}")
+    store.save(creds)
+    ok(f"Paired with CODIE ({creds.device_id[:12]}…), firmware {creds.version}")
+    return 0
+
+
+async def cmd_devices(args: argparse.Namespace) -> int:
+    paired = CredentialStore().list()
+    if not paired:
+        warn("No paired devices. Run: open27 pair HOST")
+        return 1
+    for creds in paired:
+        async with DeviceClient.from_credentials(creds, timeout=3, read_retries=0) as client:
+            try:
+                await client.ping()
+                online = True
+            except errors.Open27Error:
+                online = False
+        (ok if online else warn)(f"{creds.device_id[:12]}…  {friendly_name(creds.name)}  {creds.host}:{creds.port}  "
+                                 f"{'online' if online else 'offline'}")
+    return 0
+
+
+async def cmd_status(args: argparse.Namespace) -> int:
+    from .host.api import Device
+
+    creds = _pick(CredentialStore(), args.device)
+    async with Device(creds) as device:
+        if not await device.online():
+            return fail(f"{creds.host}:{creds.port} is not answering")
+        report = await device.capabilities()
+    ok(f"{friendly_name(creds.name)} online at {creds.host}:{creds.port}, firmware {report['firmware']}")
+    marks = {"verified": _c("⬢ verified  ", "32"), "documented_untested": _c("⬡ untested  ", "33"),
+             "unsupported": _c("⬡ unsupported", "90")}
+    for cap in report["capabilities"]:
+        print(f"   {marks[cap['status']]}  {cap['id']}")
+    return 0
+
+
+async def cmd_test(args: argparse.Namespace) -> int:
+    from .diagnostics import CHECKS, run_check
+    from .host.api import Device
+
+    creds = _pick(CredentialStore(), args.device)
+    names = [args.check] if args.check else ["tone"]
+    if any(n not in CHECKS for n in names):
+        return fail(f"Unknown check. Choose from: {', '.join(CHECKS)}")
+    failures = 0
+    async with Device(creds) as device:
+        for name in names:
+            print(f"Running {name}…")
+            result = await run_check(device, name)
+            if result.state == "completed":
+                ok(f"{name}: completed")
+            else:
+                failures += 1
+                fail(f"{name}: {result.state} {result.error.get('message') if result.error else ''}")
+    return 1 if failures else 0
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    from .settings import Settings
+
+    settings = Settings()
+    if not args.mode:
+        print(settings.mode)
+        return 0
+    if args.mode == "provider":
+        return fail("Provider mode arrives in a later release")
+    settings.mode = args.mode
+    ok(f"Mode set to {args.mode}")
+    return 0
+
+
+def cmd_unpair(args: argparse.Namespace) -> int:
+    store = CredentialStore()
+    creds = _pick(store, args.device)
+    pairing.unpair(store, creds.device_id)
+    ok(f"Forgot {creds.device_id[:12]}…. To revoke it on the device too, remove the app in its settings.")
+    return 0
+
+
+def cmd_token(args: argparse.Namespace) -> int:
+    from .settings import Settings
+
+    settings = Settings()
+    print(settings.rotate_token() if args.rotate else settings.token)
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        from .host.server import serve
+    except ImportError:
+        return fail("The service needs the optional extra: pip install open27[serve]")
+    shown = "127.0.0.1" if not args.lan else "<this computer's address>"
+    ok(f"Open27 is running. Setup page: http://{shown}:{args.port}/")
+    if args.lan:
+        warn("LAN mode: other computers can reach the service; they need the host token (open27 token).")
+    serve(port=args.port, lan=args.lan)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="open27", description="Bring your own brain to a CODE27 / CODIE device.")
+    parser.add_argument("--version", action="version", version=f"open27 {__version__}")
+    sub = parser.add_subparsers(dest="cmd")
+    p = sub.add_parser("discover", help="find devices on this network")
+    p.add_argument("--timeout", type=float, default=4.0)
+    p = sub.add_parser("pair", help="pair with a device")
+    p.add_argument("host")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--code", help="the six-digit code (asked for if omitted)")
+    p.add_argument("--scope", choices=["permanent", "session"], default="permanent")
+    sub.add_parser("devices", help="list paired devices")
+    p = sub.add_parser("status", help="connection and capability report")
+    p.add_argument("device", nargs="?")
+    p = sub.add_parser("test", help="run a safe check (default: tone)")
+    p.add_argument("device", nargs="?")
+    p.add_argument("--check", choices=["tone", "roundtrip", "lights", "animate"])
+    p = sub.add_parser("mode", help="show or set the mode")
+    p.add_argument("mode", nargs="?", choices=["body", "provider"])
+    p = sub.add_parser("unpair", help="forget a device")
+    p.add_argument("device")
+    p = sub.add_parser("serve", help="start the local service and setup page")
+    p.add_argument("--port", type=int, default=2727)
+    p.add_argument("--lan", action="store_true", help="allow other computers (token required)")
+    p = sub.add_parser("token", help="show the host token")
+    p.add_argument("--rotate", action="store_true", help="replace it with a new one")
+    return parser
+
+
+_ASYNC = {"discover": cmd_discover, "pair": cmd_pair, "devices": cmd_devices, "status": cmd_status, "test": cmd_test}
+_SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve}
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="open27", description="Bring your own brain to a CODE27 / CODIE device.")
-    parser.add_argument("--version", action="version", version=f"open27 {__version__}")
-    parser.parse_args(argv)
-    parser.print_help()
-    print("\nMore commands are coming in a later release; see Documentation/ROADMAP.md.")
-    return 0
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help()
+        return 0
+    try:
+        if args.cmd in _ASYNC:
+            return asyncio.run(_ASYNC[args.cmd](args))
+        return _SYNC[args.cmd](args)
+    except errors.Open27Error as exc:
+        return fail(exc.message)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

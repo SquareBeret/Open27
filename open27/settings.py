@@ -1,0 +1,68 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Copyright (c) 2026 Square Beret
+
+"""Service settings: the host token and the chosen mode.
+
+Stored next to the credentials (see :mod:`open27.credentials`) in ``service.json``.
+The token is generated on first use; hosts and the setup page send it with
+every service request.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+from .credentials import default_config_dir
+
+MODES = ("body", "provider")
+
+
+class Settings:
+    def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
+        self.path = Path(path) if path else default_config_dir() / "service.json"
+
+    def _load(self) -> dict[str, Any]:
+        if self.path.exists():
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        return {}
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+    @property
+    def token(self) -> str:
+        data = self._load()
+        if not data.get("token"):
+            data["token"] = "o27_" + secrets.token_urlsafe(32)
+            self._save(data)
+        return data["token"]
+
+    def rotate_token(self) -> str:
+        data = self._load()
+        data["token"] = "o27_" + secrets.token_urlsafe(32)
+        self._save(data)
+        return data["token"]
+
+    @property
+    def mode(self) -> str:
+        return self._load().get("mode", "body")
+
+    @mode.setter
+    def mode(self, value: str) -> None:
+        if value not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+        data = self._load()
+        data["mode"] = value
+        self._save(data)

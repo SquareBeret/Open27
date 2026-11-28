@@ -20,12 +20,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Iterable
+
+
+def friendly_name(name: str | None) -> str:
+    """Devices report names like ``Codie-<64 hex id>-<ip>``; show ``CODIE`` for those."""
+    if not name or re.search(r"[0-9a-f]{24,}", name, re.IGNORECASE):
+        return "CODIE"
+    return name
 
 
 @dataclass
