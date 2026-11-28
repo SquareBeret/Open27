@@ -1,0 +1,41 @@
+# Pathfinder local graph/state and scan settings (per machine, never shared)
+.pathfinder/
+.pathfinderignore
+
+# Vendor documents we may not redistribute (kept locally for reference only)
+internal_doc/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node (if tooling is added later)
+node_modules/
+
+# Secrets and per-device state: pairing credentials must never be committed
+.env
+.env.*
+!.env.example
+*.credentials.json
+.open27/
+
+# Captured audio and local test artifacts
+*.wav
+recordings/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

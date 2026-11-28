@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "api_version": "1.6.0",
+  "verified_on": [
+    { "firmware": "261125204", "date": "2026-11-28" }
+  ],
+  "features": {
+    "screen.brightness": { "status": "verified", "notes": "read and signed JSON write round trip, fw 261125204" },
+    "animation.find": { "status": "verified", "notes": "library read with contexts (~800 entries), fw 261125204" },
+    "voice.capture": { "status": "verified", "notes": "3 s capture returned as WAV once, fw 261125204" },
+    "voice.playback": { "status": "verified", "notes": "audible tone; multipart upload (body hash UNSIGNED-PAYLOAD) reached 'completed', fw 261125204" },
+    "system.proactive_control": { "status": "verified", "notes": "suspend then restore left the configuration identical, fw 261125204" },
+    "animation.preview": { "status": "verified", "notes": "the call returns when the animation finishes (2.2 s for a 1.73 s entry); can blend into the character's own idle animations, fw 261125204" },
+    "morph.preview": { "status": "documented_untested", "notes": "accepted and reset by the device; visual effect not yet confirmed" },
+    "expression.test": { "status": "documented_untested", "notes": "accepted by the device and owner released; visual effect not yet confirmed" }
+  }
+}
