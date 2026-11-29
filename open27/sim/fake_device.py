@@ -359,6 +359,7 @@ class FakeDevice:
             "feature_tag": "release", "capabilities": dict(self.feature_flags),
         }))
         self._register_body_routes()
+        self._register_ai_routes()
 
     def _bootstrap(self, rq: SimRequest) -> tuple[int, Any]:
         return _ok({"user_id": self.user_id, "language": "en", "ai_language": "en", "device_logged_in": self.logged_in})
@@ -446,6 +447,7 @@ class FakeDevice:
         ]
         self.expression_owner = ""
         self.expression_tests: list[str] = []
+        self._init_ai_state()
 
     def _new_load_generation(self) -> None:
         self.load_generation = uuid.uuid4().hex
@@ -509,6 +511,150 @@ class FakeDevice:
         r("POST", "/data/user/character/model/animation-bindings", self._animation_post)
         r("GET", "/data/user/character/model/expression-bindings", lambda rq: _ok(self._expression_state()))
         r("POST", "/data/user/character/model/expression-bindings", self._expression_post)
+
+    # ----- AI configuration (your own AI model) ------------------------------
+    def _init_ai_state(self) -> None:
+        self.ai_backend = "cloud"
+        self.ai_architecture = "chained"
+        self.conversation_active = False  # True makes AI config writes return 409, as during a conversation
+        stamp = "2026-01-01T00:00:00Z"
+        route = lambda cap, target="company_cloud": {"capability": cap, "target_type": target, "profile_id": "", "api_format": "",  # noqa: E731
+                                                    "model": "", "voice": "", "options_json": "{}", "updated_at": stamp}
+        self.ai_routes = {c: route(c) for c in ("asr", "llm", "realtime_llm", "tts", "vlm")}
+        self.ai_routes["pipeline_llm"] = route("pipeline_llm", "conversation")
+        self.ai_profiles: dict[str, dict[str, Any]] = {}
+        self.ai_profile_keys: dict[str, str] = {}  # write-only: never returned
+        self.ai_last_error: dict[str, Any] = {}
+        # What a simulated model server answers; a base URL containing one of
+        # ``unreachable_hosts`` behaves like a server CODIE can't reach.
+        self.provider_models = ["sim-model", "sim-small"]
+        self.unreachable_hosts = ["localhost", "127.0.0.1", "unreachable"]
+        fmts = lambda llm: {"llm": llm, "vlm": llm}  # noqa: E731
+        self.ai_catalog = [
+            {"id": "custom_openai_compatible", "display_name": "Custom OpenAI-compatible", "capabilities": ["asr", "vlm", "llm", "tts"],
+             "capability_formats": {**fmts(["openai_responses", "openai_chat_completions"]), "asr": ["openai_audio_transcriptions"], "tts": ["openai_audio_speech"]},
+             "default_api_formats": {"llm": "openai_responses", "vlm": "openai_responses", "asr": "openai_audio_transcriptions", "tts": "openai_audio_speech"},
+             "default_base_url": "", "editable_base_url": True, "status": "supported"},
+            {"id": "xai", "display_name": "xAI (Grok)", "capabilities": ["vlm", "llm"],
+             "capability_formats": fmts(["openai_responses", "openai_chat_completions"]),
+             "default_api_formats": {"llm": "openai_responses", "vlm": "openai_responses"},
+             "default_base_url": "https://api.x.ai/v1", "editable_base_url": False, "status": "supported"},
+            {"id": "anthropic", "display_name": "Anthropic (Claude)", "capabilities": ["vlm", "llm"],
+             "capability_formats": fmts(["anthropic_messages"]), "default_api_formats": {"llm": "anthropic_messages", "vlm": "anthropic_messages"},
+             "default_base_url": "https://api.anthropic.com/v1", "editable_base_url": False, "status": "supported"},
+        ]
+
+    def _register_ai_routes(self) -> None:
+        r = self.route
+        r("GET", "/data/user/ai/backend", lambda rq: _ok({
+            "active_state": "Busy" if self.conversation_active else "Idle", "architecture": self.ai_architecture,
+            "backend": self.ai_backend, "can_switch_now": not self.conversation_active, "local_harness": "available",
+            "local_harness_block_key": "", "local_harness_ready": True, "switch_block_key": ""}))
+        r("POST", "/data/user/ai/backend/switch", self._ai_switch_backend)
+        r("POST", "/data/user/ai/architecture", self._ai_architecture)
+        r("GET", "/data/user/ai/capability-routes", lambda rq: _ok(copy.deepcopy(list(self.ai_routes.values()))))
+        r("PUT", "/data/user/ai/capability-routes/{capability}", self._ai_set_route)
+        r("GET", "/data/user/ai/providers/catalog", lambda rq: _ok(copy.deepcopy(self.ai_catalog)))
+        r("GET", "/data/user/ai/provider-profiles", lambda rq: _ok(copy.deepcopy(list(self.ai_profiles.values()))))
+        r("POST", "/data/user/ai/provider-profiles", self._ai_create_profile)
+        r("PUT", "/data/user/ai/provider-profiles/{id}", self._ai_update_profile)
+        r("DELETE", "/data/user/ai/provider-profiles/{id}", self._ai_delete_profile)
+        r("POST", "/data/user/ai/provider-profiles/{id}/test", self._ai_test_profile)
+        r("GET", "/data/user/ai/provider-errors/latest", lambda rq: _ok(copy.deepcopy(self.ai_last_error)))
+
+    def _ai_busy(self) -> tuple[int, Any] | None:
+        return (409, _error("CONVERSATION_ACTIVE", "A conversation is active", retryable=True)) if self.conversation_active else None
+
+    def _ai_switch_backend(self, rq: SimRequest) -> tuple[int, Any]:
+        backend = (rq.json or {}).get("backend")
+        if backend not in ("cloud", "local_harness"):
+            return 400, _error("INVALID_INPUT", "backend must be cloud or local_harness")
+        if busy := self._ai_busy():
+            return busy
+        self.ai_backend = backend
+        return _ok({"backend": backend})
+
+    def _ai_architecture(self, rq: SimRequest) -> tuple[int, Any]:
+        arch = (rq.json or {}).get("architecture")
+        if arch not in ("chained", "live", "realtime"):
+            return 400, _error("INVALID_INPUT", "unknown architecture")
+        if busy := self._ai_busy():
+            return busy
+        self.ai_architecture = arch
+        return _ok({"architecture": arch})
+
+    def _ai_set_route(self, rq: SimRequest) -> tuple[int, Any]:
+        cap = rq.params["capability"]
+        if cap not in self.ai_routes:
+            return 400, _error("INVALID_INPUT", "unknown capability")
+        if busy := self._ai_busy():
+            return busy
+        body = rq.json or {}
+        if body.get("target_type") == "provider" and body.get("profile_id") not in self.ai_profiles:
+            return 400, _error("INVALID_INPUT", "unknown provider profile")
+        route = self.ai_routes[cap]
+        for f in ("target_type", "profile_id", "api_format", "model", "voice", "options_json"):
+            if f in body:
+                route[f] = body[f]
+        route["updated_at"] = formatdate(self.clock(), usegmt=True)
+        return _ok(copy.deepcopy(route))
+
+    def _ai_profile_body(self, rq: SimRequest, profile: dict[str, Any]) -> None:
+        body = rq.json or {}
+        for f in ("display_name", "base_url", "capabilities", "enabled"):
+            if f in body:
+                profile[f] = body[f]
+        if body.get("api_key"):
+            self.ai_profile_keys[profile["id"]] = body["api_key"]
+            profile["credential_status"] = "untested"
+        profile["has_credential"] = profile["id"] in self.ai_profile_keys
+
+    def _ai_create_profile(self, rq: SimRequest) -> tuple[int, Any]:
+        provider = (rq.json or {}).get("provider_id")
+        if provider not in {c["id"] for c in self.ai_catalog}:
+            return 400, _error("INVALID_INPUT", "unknown provider_id")
+        if busy := self._ai_busy():
+            return busy
+        pid = str(uuid.uuid4())
+        profile = {"id": pid, "provider_id": provider, "display_name": "", "base_url": "", "capabilities": [], "enabled": True,
+                   "credential_status": "missing", "has_credential": False}
+        self.ai_profiles[pid] = profile
+        self._ai_profile_body(rq, profile)
+        return _ok(copy.deepcopy(profile))
+
+    def _ai_update_profile(self, rq: SimRequest) -> tuple[int, Any]:
+        profile = self.ai_profiles.get(rq.params["id"])
+        if not profile:
+            return 404, _error("NOT_FOUND", "profile not found")
+        if busy := self._ai_busy():
+            return busy
+        self._ai_profile_body(rq, profile)
+        return _ok(copy.deepcopy(profile))
+
+    def _ai_delete_profile(self, rq: SimRequest) -> tuple[int, Any]:
+        if rq.params["id"] not in self.ai_profiles:
+            return 404, _error("NOT_FOUND", "profile not found")
+        if busy := self._ai_busy():
+            return busy
+        self.ai_profiles.pop(rq.params["id"])
+        self.ai_profile_keys.pop(rq.params["id"], None)
+        return _ok({})
+
+    def _ai_test_profile(self, rq: SimRequest) -> tuple[int, Any]:
+        profile = self.ai_profiles.get(rq.params["id"])
+        if not profile:
+            return 404, _error("NOT_FOUND", "profile not found")
+        url = profile.get("base_url") or ""
+        if any(h in url for h in self.unreachable_hosts):
+            self.ai_last_error = {"source": "test", "provider_id": profile["provider_id"], "profile_id": profile["id"],
+                                  "base_url": url, "code": "NETWORK_ERROR", "retryable": True,
+                                  "message": f'Get "{url}/models": dial tcp: i/o timeout', "occurred_at_ms": int(self.clock() * 1000)}
+            profile["credential_status"] = "unavailable"
+            return 502, _error("PROVIDER_TEST_FAILED", "provider connectivity test failed", retryable=True)
+        profile["credential_status"] = "valid"
+        caps = {c: ("available" if c in ("llm", "vlm") else "unavailable") for c in ("asr", "llm", "tts", "vlm")}
+        return _ok({"probe": {"status": "available", "models": list(self.provider_models), "capabilities": caps,
+                              "provider_id": profile["provider_id"]}, "profile": copy.deepcopy(profile)})
 
     # screen, proactive, lights
     def _set_brightness(self, rq: SimRequest) -> tuple[int, Any]:

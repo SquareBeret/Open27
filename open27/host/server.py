@@ -42,6 +42,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from .. import __version__
 from ..credentials import CredentialStore, DeviceCredentials, friendly_name
 from ..diagnostics import CHECK_CAPABILITIES, run_check
+from ..provider import CAPABILITIES, address_toward, catalog_choices
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
@@ -165,8 +166,6 @@ def create_app(service: Service | None = None) -> Starlette:
     async def put_settings(request: Request) -> Response:
         body = await _json(request)
         if "mode" in body:
-            if body["mode"] == "provider":
-                raise errors.Unsupported("Provider mode arrives in a later release")
             try:
                 svc.settings.mode = body["mode"]
             except ValueError as exc:
@@ -291,6 +290,53 @@ def create_app(service: Service | None = None) -> Starlette:
                      "at_ms": int(time.time() * 1000)})
         return JSONResponse({**result.to_dict(), "confirms": CHECK_CAPABILITIES.get(request.path_params["name"], [])})
 
+    # ----- your own AI model -----
+    def _publish_provider(device: Device, action: str, status: dict[str, Any]) -> None:
+        svc.publish({"source": "open27", "topic": "provider." + action, "device_id": device.device_id,
+                     "data": status, "at_ms": int(time.time() * 1000)})
+
+    async def provider_status(request: Request) -> Response:
+        return JSONResponse(await svc.device(request.path_params["device_id"]).provider.status())
+
+    async def provider_catalog(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        return JSONResponse({"providers": catalog_choices(await device.provider.catalog()),
+                             "this_computer": address_toward(device.credentials.host)})
+
+    async def provider_profile(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        provider_id = body.get("provider_id")
+        if not isinstance(provider_id, str) or not provider_id:
+            raise errors.InvalidRequest("'provider_id' is required")
+        caps = body.get("capabilities") or ["llm"]
+        if not isinstance(caps, list) or not all(c in CAPABILITIES for c in caps):
+            raise errors.InvalidRequest(f"'capabilities' must be some of {', '.join(CAPABILITIES)}")
+        profile = await device.provider.save_profile(
+            provider_id, base_url=body.get("base_url") or None, api_key=body.get("api_key") or None,
+            capabilities=caps, profile_id=body.get("profile_id") or None)
+        test = await device.provider.test_profile(profile["id"])
+        return JSONResponse({"profile": profile, "test": test.to_dict()})
+
+    async def provider_apply(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        if not body.get("profile_id") or not body.get("model"):
+            raise errors.InvalidRequest("'profile_id' and 'model' are required")
+        if body.get("backend") not in (None, "cloud", "local_harness"):
+            raise errors.InvalidRequest("'backend' must be cloud or local_harness")
+        status = await device.provider.apply(str(body["profile_id"]), str(body["model"]),
+                                             capabilities=body.get("capabilities") or ["llm"], backend=body.get("backend"))
+        _publish_provider(device, "applied", status)
+        return JSONResponse(status)
+
+    async def provider_restore(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        restored = await device.provider.restore()
+        status = await device.provider.status()
+        _publish_provider(device, "restored", status)
+        return JSONResponse({"restored": restored, **status})
+
     # ----- events -----
     async def events(ws: WebSocket) -> None:
         if not _token_ok(ws.query_params.get("token", "")) or not _host_ok(ws.headers.get("host", "")):
@@ -378,6 +424,11 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}/commands", guarded(command), methods=["POST"]),
         Route("/v1/devices/{device_id}/checks/{name}", guarded(check), methods=["POST"]),
         Route("/v1/devices/{device_id}/confirmations", guarded(confirm), methods=["POST"]),
+        Route("/v1/devices/{device_id}/provider", guarded(provider_status)),
+        Route("/v1/devices/{device_id}/provider/catalog", guarded(provider_catalog)),
+        Route("/v1/devices/{device_id}/provider/profile", guarded(provider_profile), methods=["POST"]),
+        Route("/v1/devices/{device_id}/provider/apply", guarded(provider_apply), methods=["POST"]),
+        Route("/v1/devices/{device_id}/provider/restore", guarded(provider_restore), methods=["POST"]),
         WebSocketRoute("/v1/events", events),
         Mount("/", StaticFiles(directory=UI_DIR), name="ui"),
     ]

@@ -100,9 +100,18 @@ Every command accepts an optional `correlation_id`. If the caller omits it, Open
 | Commands | `await device.<command>(…, correlation_id=…)` returning a result object | `POST /v1/devices/{device_id}/commands` |
 | Events | `async for event in device.events()` | WebSocket `/v1/events` |
 | Capabilities | `await device.capabilities()` | `GET /v1/devices/{device_id}/capabilities` |
+| Your own AI model: status | `await device.provider.status()` | `GET /v1/devices/{device_id}/provider` |
+| Providers the device supports | `await device.provider.catalog()` | `GET /v1/devices/{device_id}/provider/catalog` (plus `this_computer`, the address to use instead of localhost) |
+| Save a profile and test it from the device | `save_profile(…)` then `test_profile(id)` | `POST /v1/devices/{device_id}/provider/profile` |
+| Route capabilities to it (default: `llm` only) | `await device.provider.apply(profile_id, model, capabilities=…)` | `POST /v1/devices/{device_id}/provider/apply` |
+| Put everything back | `await device.provider.restore()` | `POST /v1/devices/{device_id}/provider/restore` |
 | Auth | n/a (in process) | Local token; localhost-only by default |
 
 The semantics are identical; the service is a thin layer over the library.
+
+### Your own AI model
+
+The device routes each capability (`llm`, `vlm`, `asr`, `tts`) to CODE27's cloud or to a provider profile stored on the device. Open27 backs up the backend, architecture, routes and profile list before its first change and restores them exactly. API keys go to the device only; Open27 never stores, logs or returns them. Status reports `uses_code27_cloud`, the capabilities still served by CODE27's cloud, so hosts can say so plainly. Apply and restore also publish `provider.applied` and `provider.restored` events.
 
 ## Versioning
 

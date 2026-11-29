@@ -12,6 +12,7 @@
     open27 status [DEVICE_ID]       connection and capability report
     open27 test [DEVICE_ID] [CHECK] run safe checks (tone, roundtrip, lights, animate)
     open27 mode [body|provider]     show or set the mode
+    open27 provider status|set|restore   use your own AI model (and undo it)
     open27 unpair DEVICE_ID         forget a device's credentials
     open27 serve [--open] [--lan]   start the local service and setup page
     open27 shortcut                 create a desktop shortcut (double-click to start)
@@ -163,11 +164,72 @@ def cmd_mode(args: argparse.Namespace) -> int:
     if not args.mode:
         print(settings.mode)
         return 0
-    if args.mode == "provider":
-        return fail("Provider mode arrives in a later release")
     settings.mode = args.mode
     ok(f"Mode set to {args.mode}")
+    if args.mode == "provider":
+        print("   Connect your model with: open27 provider set --provider custom_openai_compatible --url http://ADDRESS:PORT/v1")
     return 0
+
+
+def _print_provider_status(status: dict[str, Any]) -> None:
+    names = {"llm": "language model", "vlm": "vision", "asr": "speech recognition", "tts": "voice"}
+    print(f"   backend {status['backend']}, architecture {status['architecture']}"
+          + ("  (Open27 changes in place; undo with: open27 provider restore)" if status["applied"] else ""))
+    for r in status["routes"]:
+        where = (f"{r['provider']} {r['model'] or ''} at {r['base_url']}" if r["target"] == "provider"
+                 else "CODE27's cloud" if r["target"] == "company_cloud" else r["target"])
+        (ok if r["target"] == "provider" else warn)(f"{names.get(r['capability'], r['capability'])}: {where}")
+
+
+async def cmd_provider(args: argparse.Namespace) -> int:
+    from .host.api import Device
+
+    creds = _pick(CredentialStore(), args.device)
+    async with Device(creds) as device:
+        setup = device.provider
+        if args.action == "status":
+            _print_provider_status(await setup.status())
+            return 0
+        if args.action == "restore":
+            if not await setup.restore():
+                warn("Nothing to restore: Open27 hasn't changed this device's AI settings.")
+                return 0
+            ok("Restored the device's previous AI settings.")
+            _print_provider_status(await setup.status())
+            return 0
+        # set
+        if not args.provider:
+            choices = ", ".join(c["id"] for c in await setup.catalog())
+            return fail(f"--provider is required ({choices})")
+        key = None
+        if args.key_env:
+            key = os.environ.get(args.key_env)
+            if not key:
+                return fail(f"Environment variable {args.key_env} is empty")
+        elif args.key:
+            import getpass
+
+            key = getpass.getpass("API key (sent to the device only, not stored by Open27): ") or None
+        caps = [c.strip() for c in args.capabilities.split(",") if c.strip()]
+        profile = await setup.save_profile(args.provider, base_url=args.url, api_key=key, capabilities=caps)
+        print("Testing the connection from the device…")
+        test = await setup.test_profile(profile["id"])
+        if not test.ok:
+            fail(f"The device couldn't use this provider: {test.error}")
+            if test.hint:
+                warn(test.hint)
+            warn("Nothing was routed. Undo the saved profile with: open27 provider restore")
+            return 1
+        ok(f"Connected. Models: {', '.join(test.models) or '(none listed)'}")
+        if not args.model:
+            warn("Choose one and run again with --model NAME")
+            return 1
+        if test.models and args.model not in test.models:
+            return fail(f"'{args.model}' isn't offered by this server. Choose from: {', '.join(test.models)}")
+        status = await setup.apply(profile["id"], args.model, capabilities=caps, backend=args.backend)
+        ok(f"CODIE now uses {args.model} for: {', '.join(caps)}")
+        _print_provider_status(status)
+        return 0
 
 
 def cmd_unpair(args: argparse.Namespace) -> int:
@@ -232,6 +294,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check", choices=["tone", "roundtrip", "lights", "animate", "screen", "expression"])
     p = sub.add_parser("mode", help="show or set the mode")
     p.add_argument("mode", nargs="?", choices=["body", "provider"])
+    p = sub.add_parser("provider", help="use your own AI model (status, set, restore)")
+    p.add_argument("action", choices=["status", "set", "restore"])
+    p.add_argument("--device")
+    p.add_argument("--provider", help="custom_openai_compatible for Ollama, LM Studio, llama.cpp…; or openai, xai, anthropic…")
+    p.add_argument("--url", help="server address as CODIE sees it, e.g. http://192.168.1.20:11434/v1 (not localhost)")
+    p.add_argument("--model")
+    p.add_argument("--key", action="store_true", help="ask for an API key (hidden input)")
+    p.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable")
+    p.add_argument("--capabilities", default="llm", help="comma-separated: llm,vlm,asr,tts (default: llm)")
+    p.add_argument("--backend", choices=["cloud", "local_harness"], help="also switch the device's backend (not needed for llm)")
     p = sub.add_parser("unpair", help="forget a device")
     p.add_argument("device")
     p = sub.add_parser("serve", help="start the local service and setup page")
@@ -244,7 +316,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_ASYNC = {"discover": cmd_discover, "pair": cmd_pair, "devices": cmd_devices, "status": cmd_status, "test": cmd_test}
+_ASYNC = {"discover": cmd_discover, "pair": cmd_pair, "devices": cmd_devices, "status": cmd_status, "test": cmd_test,
+          "provider": cmd_provider}
 _SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve, "shortcut": cmd_shortcut}
 
 

@@ -32,6 +32,7 @@ from ..body import Body
 from ..capabilities import capability_report
 from ..credentials import CredentialStore, DeviceCredentials
 from ..proactive import ProactiveControl
+from ..provider import ProviderSetup
 from ..transport import errors
 from ..transport.client import DeviceClient
 from ..transport.events import EventStream
@@ -82,6 +83,7 @@ class Device:
         self.media = Media(self.client)
         self.body = Body(self.client)
         self.proactive = ProactiveControl(self.client, backup_dir=proactive_backup_dir)
+        self.provider = ProviderSetup(self.client, backup_dir=proactive_backup_dir)
         self._events_connect = events_connect
 
     @property

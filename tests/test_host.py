@@ -147,6 +147,48 @@ class ParityTests(ServiceCase):
         self.assertEqual(self.cmd(device_id, "device.state", cid="op-42")["correlation_id"], "op-42")
 
 
+class ProviderServiceTests(ServiceCase):
+    def test_connect_apply_and_restore_through_the_service(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        base = f"/v1/devices/{device_id}/provider"
+        cat = self.http.get(base + "/catalog", headers=self.auth).json()
+        self.assertEqual(cat["providers"][0]["id"], "custom_openai_compatible", "local servers first")
+        self.assertEqual(cat["providers"][0]["key"], "optional")
+        self.assertIn("this_computer", cat)
+
+        bad = self.http.post(base + "/profile", json={"provider_id": "custom_openai_compatible",
+                                                      "base_url": "http://localhost:11434/v1"}, headers=self.auth).json()
+        self.assertFalse(bad["test"]["ok"])
+        self.assertIn("network address", bad["test"]["hint"])
+
+        r = self.http.post(base + "/profile", json={"provider_id": "custom_openai_compatible", "api_key": "sk-secret",
+                                                    "base_url": "http://192.168.1.20:11434/v1"}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertNotIn("sk-secret", r.text)
+        self.assertEqual(body["profile"]["id"], bad["profile"]["id"], "Open27 reuses its own profile")
+        self.assertEqual(body["test"]["models"], ["sim-model", "sim-small"])
+
+        status = self.http.post(base + "/apply", json={"profile_id": body["profile"]["id"], "model": "sim-model"},
+                                headers=self.auth).json()
+        self.assertTrue(status["applied"])
+        self.assertEqual(sorted(status["uses_code27_cloud"]), ["asr", "tts", "vlm"])
+        self.assertEqual(fake.ai_routes["llm"]["target_type"], "provider")
+        self.assertNotIn("sk-secret", self.http.get(base, headers=self.auth).text)
+
+        restored = self.http.post(base + "/restore", headers=self.auth).json()
+        self.assertTrue(restored["restored"])
+        self.assertFalse(restored["applied"])
+        self.assertEqual(fake.ai_routes["llm"]["target_type"], "company_cloud")
+        self.assertEqual(fake.ai_profiles, {})
+
+    def test_apply_needs_profile_and_model(self):
+        device_id = self.pair("codie-a.test")
+        r = self.http.post(f"/v1/devices/{device_id}/provider/apply", json={"model": "x"}, headers=self.auth)
+        self.assertEqual(r.status_code, 400)
+
+
 class DevicesTests(ServiceCase):
     def test_two_devices_independently(self):
         a, b = self.pair("codie-a.test"), self.pair("codie-b.test")
@@ -166,7 +208,8 @@ class DevicesTests(ServiceCase):
         self.assertEqual({d["paired_device_id"] for d in found}, {"dev-a", None})
         report = self.http.get(f"/v1/devices/{device_id}/capabilities", headers=self.auth).json()
         self.assertTrue(report["capabilities"])
-        self.assertEqual(self.http.put("/v1/settings", json={"mode": "provider"}, headers=self.auth).status_code, 404)
+        self.assertEqual(self.http.put("/v1/settings", json={"mode": "provider"}, headers=self.auth).json()["mode"], "provider")
+        self.assertEqual(self.http.put("/v1/settings", json={"mode": "dream"}, headers=self.auth).status_code, 400)
         self.assertEqual(self.http.put("/v1/settings", json={"mode": "body"}, headers=self.auth).json()["mode"], "body")
         self.assertEqual(self.http.post(f"/v1/devices/{device_id}/checks/tone", headers=self.auth).json()["state"], "completed")
         self.assertEqual(self.http.post(f"/v1/devices/{device_id}/checks/animate", headers=self.auth).json()["state"], "completed")
@@ -270,7 +313,9 @@ class CliTests(unittest.TestCase):
     def test_exit_codes(self):
         self.assertEqual(cli.main(["mode"]), 0)
         self.assertEqual(cli.main(["mode", "body"]), 0)
-        self.assertEqual(cli.main(["mode", "provider"]), 1)
+        self.assertEqual(cli.main(["mode", "provider"]), 0)
+        self.assertEqual(cli.main(["mode", "body"]), 0)
+        self.assertEqual(cli.main(["provider", "status"]), 1)  # nothing paired
         self.assertEqual(cli.main(["token"]), 0)
         self.assertEqual(cli.main(["devices"]), 1)          # nothing paired
         self.assertEqual(cli.main(["status"]), 1)           # nothing paired
