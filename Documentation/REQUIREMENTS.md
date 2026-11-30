@@ -4,7 +4,7 @@ The baseline Open27 is built against. Each requirement lists where it came from 
 
 Sources:
 - **Host plan:** the original device-integration plan of the first host project, generalized so it doesn't depend on that host.
-- **Research:** [RESEARCH_NOTES.md](RESEARCH_NOTES.md).
+- **Research:** the vendor's Local Network API documentation and observed device behaviour (see [HARDWARE_CHECKS.md](HARDWARE_CHECKS.md)).
 - **Setup:** the goal of making Open27 usable without writing code.
 
 ## Requirements
@@ -50,7 +50,7 @@ Asset enrolment, permissions and per-user or per-persona access, action metadata
 
 ## Open hardware questions
 
-From [RESEARCH_NOTES.md](RESEARCH_NOTES.md) §7, with the requirement each affects:
+Questions raised while reading the API documentation, with the requirement each affects:
 
 | Question | Affects |
 |---|---|

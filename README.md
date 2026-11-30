@@ -52,7 +52,7 @@ Open27 runs a local service your app can use instead of talking to CODIE directl
 - [Host contract](Documentation/HOST_CONTRACT.md): the service's endpoints, events and checks
 - [Hardware checks](Documentation/HARDWARE_CHECKS.md): what's confirmed on a real CODIE, and how
 - [Changelog](CHANGELOG.md) and [roadmap](Documentation/ROADMAP.md)
-- [Research notes](Documentation/RESEARCH_NOTES.md), [prior art](Documentation/PRIOR_ART.md) and an [endpoint index](Documentation/ENDPOINTS.md)
+- [Prior art](Documentation/PRIOR_ART.md): related community projects and how Open27 differs
 
 The vendor's API specification isn't redistributed here; it's available from your device's Local Network API documentation.
 
