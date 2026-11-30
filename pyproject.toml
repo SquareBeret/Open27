@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open27"
-version = "0.0.1"
+version = "0.1.0"
 description = "Bring your own brain to a CODE27 / CODIE companion device: a sovereign-first client and bridge for the CODE27 Local Network API."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,22 +13,37 @@ license-files = ["LICENSE"]
 authors = [{ name = "Square Beret" }]
 keywords = ["code27", "codie", "companion", "robot", "local-first", "llm", "sovereign-ai"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Home Automation",
   "Framework :: AsyncIO",
 ]
+# The setup page and local service are the main way people use Open27, so their packages are included.
 dependencies = [
   "httpx>=0.27",
   "websockets>=12",
+  "starlette>=0.37",
+  "uvicorn>=0.30",
+  "zeroconf>=0.132",
 ]
 
 [project.optional-dependencies]
-discovery = ["zeroconf>=0.132"]
-serve = ["starlette>=0.37", "uvicorn>=0.30", "zeroconf>=0.132"]
-dev = ["pytest>=8", "starlette>=0.37", "uvicorn>=0.30"]
+# Kept so older install commands (open27[serve]) still work; everything is included by default now.
+discovery = []
+serve = []
+dev = ["pytest>=8", "build>=1.2"]
+
+[project.urls]
+Homepage = "https://github.com/SquareBeret/open27"
+Changelog = "https://github.com/SquareBeret/open27/blob/main/CHANGELOG.md"
+Issues = "https://github.com/SquareBeret/open27/issues"
 
 [project.scripts]
 open27 = "open27.cli:main"

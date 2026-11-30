@@ -18,5 +18,5 @@ See [REQUIREMENTS.md](REQUIREMENTS.md) for the full requirement list and [HOST_C
 
 ## Status
 
-- **Stage 1: in progress.**
-- Stages 2–4: planned.
+- **Stages 1–4: delivered in v0.1.0** (see [CHANGELOG.md](../CHANGELOG.md)).
+- Next: the items under "Next release" above.
