@@ -34,6 +34,8 @@ from .transport.client import DeviceClient
 RECORD_LIMIT_SECONDS = 30
 _RECORD = "/data/user/voice_clone/device_record"
 _MEDIA = "/data/user/media/sessions"
+# Images and video need a layout: percentages of the screen, plus how the picture fits (contain, cover, stretch).
+FULL_SCREEN: dict[str, Any] = {"x_percent": 0, "y_percent": 0, "width_percent": 100, "height_percent": 100, "fit": "contain"}
 
 
 class CaptureFailed(errors.Open27Error):
@@ -194,11 +196,15 @@ class Media:
             playback["muted"] = muted
         if start_position_ms is not None:
             playback["start_position_ms"] = start_position_ms
+        kind = content_type.split("/", 1)[0]
         request: dict[str, Any] = {
             "request_id": correlation_id[:128],
             "conflict_policy": "replace" if replace else "reject",
-            "playback": playback,
         }
+        if kind != "image":  # CODIE refuses playback settings for a still image ("images do not accept playback")
+            request["playback"] = playback
+        if layout is None and kind in ("image", "video"):
+            layout = FULL_SCREEN  # CODIE refuses images and video without one ("layout is required")
         if layout is not None:
             request["layout"] = layout
         if max_duration_ms is not None:

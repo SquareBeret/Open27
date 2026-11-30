@@ -104,6 +104,24 @@ class SecurityTests(ServiceCase):
         page = self.http.get("/").text  # TestClient's peer is "testclient", not loopback
         self.assertNotIn(self.rig.settings.token, page)
 
+    def test_page_assets_carry_the_build_so_updates_are_not_cached(self):
+        page = self.http.get("/")
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        for asset in ("app.js", "theme.css", "fonts.css"):
+            self.assertRegex(page.text, rf'"{asset}\?v=[0-9a-f]+"')
+            self.assertEqual(self.http.get(f"/{asset}?v=anything").status_code, 200)
+
+    def test_fonts_are_bundled_not_fetched(self):
+        page = self.http.get("/").text
+        self.assertNotIn("fonts.googleapis", page)
+        css = self.http.get("/fonts.css").text
+        files = set(__import__("re").findall(r"url\(fonts/([^)]+)\)", css))
+        self.assertEqual(len(files), 10)
+        for name in files:
+            r = self.http.get(f"/fonts/{name}")
+            self.assertEqual(r.status_code, 200, name)
+            self.assertTrue(r.content.startswith(b"wOF2"), name)
+
     def test_lan_mode_still_requires_the_token(self):
         svc = self.rig.service()
         svc.lan = True
@@ -407,13 +425,12 @@ class DevicesTests(ServiceCase):
     def test_confirmations_fill_in_the_capability_report_and_unpair_clears_them(self):
         device_id = self.pair("codie-a.test")
         caps = lambda: {c["id"]: c for c in self.http.get(f"/v1/devices/{device_id}/capabilities", headers=self.auth).json()["capabilities"]}
-        self.assertEqual(caps()["lights.switch"]["status"], "documented_untested")
-        check = self.http.post(f"/v1/devices/{device_id}/checks/lights", headers=self.auth).json()
-        self.assertEqual((check["state"], check["confirms"]), ("completed", ["lights.switch"]))
-        self.assertTrue(self.rig.by_id["dev-a"].lights["enabled"])  # blinked and restored
+        self.assertEqual(caps()["character.outfit"]["status"], "documented_untested")
+        check = self.http.post(f"/v1/devices/{device_id}/checks/outfit", headers=self.auth).json()
+        self.assertEqual((check["state"], check["confirms"]), ("completed", ["character.outfit"]))
         r = self.http.post(f"/v1/devices/{device_id}/confirmations", json={"capabilities": check["confirms"], "works": True}, headers=self.auth)
         self.assertEqual(r.status_code, 200)
-        after = caps()["lights.switch"]
+        after = caps()["character.outfit"]
         self.assertEqual((after["status"], after["confirmed_here"]), ("verified", True))
         self.http.post(f"/v1/devices/{device_id}/confirmations", json={"capabilities": ["screen.power"], "works": False}, headers=self.auth)
         self.assertEqual((caps()["screen.power"]["status"], caps()["screen.power"]["confirmed_here"]), ("documented_untested", False))
@@ -432,6 +449,168 @@ class DevicesTests(ServiceCase):
         expression = self.http.post(f"/v1/devices/{device_id}/checks/expression", headers=self.auth).json()
         self.assertEqual((expression["state"], expression["data"]["channel"]), ("completed", "happy"))
         self.assertEqual(fake.expression_owner, "")
+
+    def test_setup_finished_is_kept_by_the_service_and_cleared_on_unpair(self):
+        device_id = self.pair("codie-a.test")
+        listed = lambda: {d["device_id"]: d for d in self.http.get("/v1/devices", headers=self.auth).json()["devices"]}
+        self.assertFalse(listed()[device_id]["setup_finished"])
+        r = self.http.put(f"/v1/devices/{device_id}/setup", json={"finished": True}, headers=self.auth)
+        self.assertEqual(r.json(), {"device_id": device_id, "setup_finished": True})
+        self.assertTrue(listed()[device_id]["setup_finished"])
+        self.assertEqual(self.http.put(f"/v1/devices/{device_id}/setup", json={"finished": "yes"}, headers=self.auth).status_code, 400)
+        self.http.put(f"/v1/devices/{device_id}/setup", json={"finished": False}, headers=self.auth)  # "Run setup again"
+        self.assertFalse(listed()[device_id]["setup_finished"])
+        self.http.put(f"/v1/devices/{device_id}/setup", json={"finished": True}, headers=self.auth)
+        self.http.delete(f"/v1/devices/{device_id}", headers=self.auth)
+        self.assertFalse(self.rig.settings.setup_finished(device_id))
+        self.assertEqual(self.http.put("/v1/devices/nope/setup", json={"finished": True}, headers=self.auth).status_code, 404)
+
+    def test_online_follows_the_device(self):
+        device_id = self.pair("codie-a.test")
+        online = lambda: self.http.get(f"/v1/devices/{device_id}/online", headers=self.auth).json()["online"]
+        self.assertTrue(online())
+        self.rig.by_id["dev-a"].offline = True
+        self.assertFalse(online())
+        self.rig.by_id["dev-a"].offline = False
+        self.assertTrue(online())
+
+    def test_silent_checks_only_read(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id["dev-a"]
+        before = len([m for m, _ in fake.requests if m != "GET"])
+        brightness = self.http.post(f"/v1/devices/{device_id}/checks/brightness", headers=self.auth).json()
+        self.assertEqual(brightness["state"], "completed")
+        self.assertEqual(brightness["data"]["level"], fake.brightness["level"])
+        library = self.http.post(f"/v1/devices/{device_id}/checks/library", headers=self.auth).json()
+        self.assertEqual(library["state"], "completed")
+        self.assertGreater(library["data"]["entries"], 0)
+        self.assertEqual(len([m for m, _ in fake.requests if m != "GET"]), before)  # nothing written
+
+    def test_feature_tests_restore_what_they_change(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id["dev-a"]
+        run = lambda name, params=None: self.http.post(f"/v1/devices/{device_id}/checks/{name}",
+                                                      json={"params": params} if params else None, headers=self.auth).json()
+        lights, brightness, cloth = dict(fake.lights), dict(fake.brightness), fake.model_state()["cloth_number"]
+        for name in ("lights", "dim", "image", "outfit", "light_pattern", "preference"):
+            r = run(name)
+            self.assertEqual(r["state"], "completed", (name, r))
+        self.assertEqual(fake.lights, lights)
+        self.assertEqual(fake.brightness, brightness)
+        self.assertEqual(fake.model_state()["cloth_number"], cloth)
+        self.assertIsNone(fake.light_preview)
+        self.assertEqual(run("light_pattern", {"project": "project_sim_1"})["state"], "completed")
+        self.assertEqual(run("light_pattern", {"project": "nope"})["state"], "failed")
+
+    def test_light_switch_blink_sends_every_switch(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id["dev-a"]
+        sent = []
+        original = fake._set_lights
+        fake.routes[("POST", "/data/user/light-master-switch")] =lambda rq: (sent.append(dict(rq.json)), original(rq))[1]
+        self.http.post(f"/v1/devices/{device_id}/checks/lights", headers=self.auth)
+        self.assertEqual(sent[0], {"enabled": False, "normalEnabled": False, "musicEnabled": False})
+        self.assertEqual(sent[-1], {"enabled": True, "normalEnabled": True, "musicEnabled": True})
+
+    def test_picker_checks_take_params_and_options(self):
+        device_id = self.pair("codie-a.test")
+        options = lambda name, q="": self.http.get(f"/v1/devices/{device_id}/checks/{name}/options{q}", headers=self.auth).json()
+        run = lambda name, params: self.http.post(f"/v1/devices/{device_id}/checks/{name}", json={"params": params}, headers=self.auth).json()
+        slots = options("character")
+        self.assertEqual(run("character", {"slot": slots["default"]})["data"]["slot"], slots["default"])  # one-way
+        self.assertEqual(self.rig.by_id["dev-a"].slot, slots["default"])
+        contexts = options("animate")
+        found = options("animate", f"?context={contexts['default']}")
+        r = run("animate", {"animation_id": found["default"], "context": contexts["default"]})
+        self.assertEqual((r["state"], str(r["data"]["animation_id"])), ("completed", found["default"]))
+        channel = options("expression")["default"]
+        self.assertEqual(run("expression", {"channel": channel})["data"]["channel"], channel)
+        self.assertEqual(run("expression", {"channel": "not-a-channel"})["state"], "failed")
+        self.assertEqual(self.http.get(f"/v1/devices/{device_id}/checks/nope/options", headers=self.auth).status_code, 400)
+        self.assertEqual(self.http.post(f"/v1/devices/{device_id}/checks/tone", json={"params": "x"}, headers=self.auth).status_code, 400)
+
+    def test_self_verifying_checks_record_their_answer(self):
+        device_id = self.pair("codie-a.test")
+        r = self.http.post(f"/v1/devices/{device_id}/checks/proactive", headers=self.auth).json()
+        self.assertEqual((r["state"], r["auto"]), ("completed", True))
+        self.assertTrue(self.rig.settings.confirmations(device_id)["system.proactive_control"]["works"])
+        tone = self.http.post(f"/v1/devices/{device_id}/checks/tone", headers=self.auth).json()
+        self.assertFalse(tone["auto"])
+        self.assertNotIn("voice.playback", self.rig.settings.confirmations(device_id))  # the user answers that one
+
+    def test_activity_log_records_filters_and_survives_a_restart(self):
+        device_id = self.pair("codie-a.test")
+        get = lambda q="": self.http.get(f"/v1/log{q}", headers=self.auth).json()["entries"]
+        self.assertEqual(get()[0]["topic"], "device.paired")
+        self.http.post(f"/v1/devices/{device_id}/checks/expression", json={"params": {"channel": "nope"}}, headers=self.auth)
+        self.http.post(f"/v1/devices/{device_id}/checks/tone", headers=self.auth)
+        problems = get("?level=problem")
+        self.assertEqual([e["message"] for e in problems], ["Test 'expression' failed: Expression channel 'nope' isn't bound on this character"])
+        newest = get()[0]["id"]
+        self.assertEqual(get(f"?since={newest}"), [])
+        self.assertEqual(self.http.get("/v1/log?level=loud", headers=self.auth).status_code, 400)
+        # CODIE going offline and back is logged once each way.
+        self.rig.by_id["dev-a"].offline = True
+        self.http.get(f"/v1/devices/{device_id}/online", headers=self.auth)
+        self.http.get(f"/v1/devices/{device_id}/online", headers=self.auth)
+        self.rig.by_id["dev-a"].offline = False
+        self.http.get(f"/v1/devices/{device_id}/online", headers=self.auth)
+        self.assertEqual([e["topic"] for e in get()[:2]], ["device.online", "device.offline"])
+        # A new service (a restart) reads the same log.
+        again = TestClient(create_app(self.rig.service()))
+        self.assertEqual(again.get("/v1/log", headers=self.auth).json()["entries"][0]["id"], get()[0]["id"])
+
+    def test_activity_log_captures_codie_errors_once_and_never_keys(self):
+        device_id = self.pair("codie-a.test")
+        svc = self.app.state.service
+        fake = self.rig.by_id["dev-a"]
+        sid = self.http.post("/v1/services", json={"provider_id": "openai", "name": "OpenAI", "api_key": "sk-secret-123"},
+                             headers=self.auth).json()["id"]
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {"llm": {"target": "service", "service_id": sid, "model": "m"}}},
+                           headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        pid = svc.services.profiles_for(svc.device(device_id).provider.device_key)[sid]
+        fake.ai_last_error = {"profile_id": pid, "code": "AUTH_ERROR", "message": "bad key", "occurred_at_ms": 111}
+        first = self.http.portal.call(svc.watcher.check_errors, device_id)
+        self.assertEqual(first["code"], "AUTH_ERROR")
+        self.assertIsNone(self.http.portal.call(svc.watcher.check_errors, device_id))  # same record: not again
+        entry = self.http.get("/v1/log?level=problem", headers=self.auth).json()["entries"][0]
+        self.assertIn("AUTH_ERROR", entry["message"])
+        self.assertNotIn("sk-secret-123", svc.activity.path.read_text(encoding="utf-8"))
+
+    def test_last_tested_is_kept_per_device(self):
+        device_id = self.pair("codie-a.test")
+        self.http.post(f"/v1/devices/{device_id}/checks/tone", headers=self.auth)
+        self.http.post(f"/v1/devices/{device_id}/checks/expression", json={"params": {"channel": "nope"}}, headers=self.auth)
+        runs = self.http.get(f"/v1/devices/{device_id}/checks", headers=self.auth).json()["runs"]
+        self.assertEqual((runs["tone"]["state"], runs["expression"]["state"]), ("completed", "failed"))
+        self.assertGreater(runs["tone"]["at"], 0)
+        self.http.delete(f"/v1/devices/{device_id}", headers=self.auth)
+        self.assertEqual(self.rig.settings.runs(device_id), {})
+
+    def test_log_interval_setting(self):
+        self.assertEqual(self.http.get("/v1/service", headers=self.auth).json()["log_interval_s"], 30)
+        self.assertEqual(self.http.put("/v1/settings", json={"log_interval_s": 5}, headers=self.auth).json()["log_interval_s"], 5)
+        for bad in (0, 1.5, "5", True):
+            self.assertEqual(self.http.put("/v1/settings", json={"log_interval_s": bad}, headers=self.auth).status_code, 400, bad)
+        self.assertEqual(self.rig.settings.log_interval_s, 5)
+
+    def test_images_get_a_layout(self):
+        device_id = self.pair("codie-a.test")
+        img = base64.b64encode(b"\x89PNG fake").decode()
+        r = self.cmd(device_id, "screen.image", {"image_base64": img, "seconds": 1})
+        self.assertNotEqual(r["state"], "failed", r)  # the simulator, like CODIE, refuses images without a layout
+        layout = {"x_percent": 10, "y_percent": 10, "width_percent": 50, "height_percent": 50, "fit": "cover"}
+        self.assertNotEqual(self.cmd(device_id, "screen.image", {"image_base64": img, "layout": layout})["state"], "failed")
+
+    def test_latest_provider_error(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id["dev-a"]
+        fake.ai_last_error = {}
+        self.assertIsNone(self.http.get(f"/v1/devices/{device_id}/provider/latest-error", headers=self.auth).json()["error"])
+        fake.ai_last_error = {"profile_id": "p1", "code": "NETWORK_ERROR", "message": "i/o timeout", "occurred_at_ms": 1}
+        err = self.http.get(f"/v1/devices/{device_id}/provider/latest-error", headers=self.auth).json()["error"]
+        self.assertEqual((err["code"], err["message"]), ("NETWORK_ERROR", "i/o timeout"))
 
     def test_wrong_pairing_code_is_an_error(self):
         r = self.http.post("/v1/pairing", json={"host": "codie-a.test", "port": 8081}, headers=self.auth)

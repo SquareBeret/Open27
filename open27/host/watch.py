@@ -32,6 +32,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..provider.relay import answers_http, split_target
+from ..transport import errors
 
 if TYPE_CHECKING:  # pragma: no cover
     from .server import Service
@@ -51,6 +52,7 @@ class RouteWatcher:
         self._checked_at: dict[tuple[str, str], int] = {}        # ms of the last check of each job
         self.fallbacks: dict[str, list[dict[str, Any]]] = {}     # device -> jobs moved to the cloud automatically
         self._seen_error: dict[str, tuple[Any, ...] | None] = {}  # device -> CODIE's error record at the last check
+        self._logged_error: dict[str, tuple[Any, ...]] = {}       # device -> the error record last put in the log
 
     def snapshot(self, device_id: str) -> dict[str, dict[str, Any]]:
         return {job: dict(h) for job, h in self.health.get(device_id, {}).items()}
@@ -140,6 +142,44 @@ class RouteWatcher:
                           "at_ms": record["at_ms"]})
         log.warning("%s on %s moved to CODE27's cloud because %s stopped answering", JOB_NAMES.get(job, job),
                     device_id, entry.get("service_name"))
+
+    async def check_errors(self, device_id: str) -> dict[str, Any] | None:
+        """Read CODIE's latest AI service error record and publish it once if it's new (for the activity log).
+
+        Runs on the log cycle, separately from the health checks. A record already in the log (for example
+        from before a restart) isn't repeated. Returns the published event's data, or None.
+        """
+        device = self.svc.device(device_id)
+        try:
+            latest = await device.provider._get("/provider-errors/latest") or {}
+        except errors.Unsupported:  # answered, but no error record on this firmware
+            latest = {}
+        except Exception:
+            self.svc.note_online(device_id, False)
+            return None
+        self.svc.note_online(device_id, True)
+        if not latest:
+            return None
+        key = (latest.get("profile_id"), latest.get("occurred_at_ms"), latest.get("code"), latest.get("message"))
+        if self._logged_error.get(device_id) == key:
+            return None
+        self._logged_error[device_id] = key
+        if any(e.get("topic") == "provider.error" and e.get("device_id") == device_id
+               and (e["details"].get("profile_id"), e["details"].get("occurred_at_ms"), e["details"].get("code"),
+                    e["details"].get("message")) == key for e in self.svc.activity.entries):
+            return None
+        sid = next((s for s, p in self.svc.services.profiles_for(device.provider.device_key).items()
+                    if p == latest.get("profile_id")), None)
+        service = next((s for s in self.svc.services.list() if s["id"] == sid), None) if sid else None
+        data = {k: latest.get(k) for k in ("profile_id", "provider_id", "code", "message", "occurred_at_ms", "retryable")}
+        data.update({"service_id": sid, "service_name": service["name"] if service else None})
+        self.svc.publish({"source": "open27", "topic": "provider.error", "device_id": device_id, "data": data,
+                          "at_ms": int(self.clock() * 1000)})
+        return data
+
+    async def check_errors_all(self) -> None:
+        for creds in self.svc.store.list():
+            await self.check_errors(creds.device_id)
 
     async def check_all(self) -> None:
         for creds in self.svc.store.list():

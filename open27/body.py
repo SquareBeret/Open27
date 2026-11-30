@@ -110,12 +110,14 @@ class Body:
 
     async def set_light_switch(self, *, enabled: bool | None = None, music: bool | None = None,
                                normal: bool | None = None, correlation_id: str | None = None) -> dict[str, Any]:
-        current = await self.light_switch()
-        body = {
-            "enabled": current.get("enabled", True) if enabled is None else enabled,
-            "musicEnabled": current.get("musicEnabled", True) if music is None else music,
-            "normalEnabled": current.get("normalEnabled", True) if normal is None else normal,
-        }
+        """Send only the switches given; the device leaves omitted ones unchanged.
+
+        ``normalEnabled`` overrides ``enabled`` on the device, so re-sending the current
+        ``normalEnabled`` alongside ``enabled: false`` would leave the lights on.
+        """
+        body = {k: v for k, v in (("enabled", enabled), ("musicEnabled", music), ("normalEnabled", normal)) if v is not None}
+        if not body:
+            raise errors.InvalidRequest("Give at least one of enabled, music, normal")
         return (await self.client.post("/data/user/light-master-switch", json=body, correlation_id=correlation_id)).data or {}
 
     async def light_projects(self) -> list[dict[str, Any]]:
@@ -157,8 +159,11 @@ class Body:
 
     # ----- animation ----------------------------------------------------
     async def animation_library(self) -> dict[str, Any]:
-        """The full animation catalog (entries with contexts and usages) plus the model snapshot."""
-        return await self._get(_ANIMATION) or {}
+        """The full animation catalog (entries with contexts and usages) plus the model snapshot.
+
+        About 800 entries on a real CODIE; the first read after a while can take well over 10 s.
+        """
+        return (await self.client.get(_ANIMATION, timeout=30.0)).data or {}
 
     async def find_animations(self, *, context: str | None = None, name: str | None = None,
                               kind: str | None = None) -> list[dict[str, Any]]:

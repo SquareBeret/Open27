@@ -11,6 +11,9 @@
     "voice.playback": { "status": "verified", "notes": "audible tone; multipart upload (body hash UNSIGNED-PAYLOAD) reached 'completed', fw 261125204" },
     "system.proactive_control": { "status": "verified", "notes": "suspend then restore left the configuration identical, fw 261125204" },
     "animation.preview": { "status": "verified", "notes": "the call returns when the animation finishes (2.2 s for a 1.73 s entry); can blend into the character's own idle animations, fw 261125204" },
+    "lights.switch": { "status": "verified", "notes": "visible off and on; normalEnabled overrides enabled, so all three switches are sent, fw 261125204" },
+    "lights.projects": { "status": "verified", "notes": "unsaved draft preview (one solid layer, 17 LEDs) visibly changed colour, then stop restored the applied template, fw 261125204" },
+    "screen.image": { "status": "verified", "notes": "PNG shown over the character for 5 s; needs a layout and no playback block, fw 261125204" },
     "morph.preview": { "status": "documented_untested", "notes": "accepted and reset by the device; visual effect not yet confirmed" },
     "expression.test": { "status": "documented_untested", "notes": "accepted by the device and owner released; visual effect not yet confirmed" }
   }

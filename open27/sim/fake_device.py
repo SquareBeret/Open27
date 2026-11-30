@@ -700,6 +700,13 @@ class FakeDevice:
         return _ok({"programId": pid, "entries": []})
 
     def _preview_light(self, rq: SimRequest) -> tuple[int, Any]:
+        draft = (rq.json or {}).get("project")
+        if isinstance(draft, dict):  # an unsaved draft, as the spec allows
+            missing = [k for k in ("name", "version", "ledCount", "durationMs", "segments") if k not in draft]
+            if missing:
+                return 400, _error("INVALID_ARGUMENT", f"Draft is missing {', '.join(missing)}")
+            self.light_preview = draft
+            return _ok({"success": True})
         pid = (rq.json or {}).get("project_id")
         if not any(p["id"] == pid for p in self.light_projects):
             return 404, _error("NOT_FOUND", "Unknown light project")
@@ -801,6 +808,10 @@ class FakeDevice:
         kind = ctype.split("/")[0] if ctype.split("/")[0] in {"audio", "image", "video"} else None
         if kind is None:
             return 415, _error("UNSUPPORTED_MEDIA_TYPE", f"Unsupported type {ctype}")
+        if kind in ("image", "video") and not request.get("layout"):  # as the real device (fw 261125204)
+            return 400, _error("INVALID_ARGUMENT", "layout is required for images and videos")
+        if kind == "image" and "playback" in request:  # also as the real device
+            return 400, _error("INVALID_ARGUMENT", "images do not accept playback")
         session_id = uuid.uuid4().hex
         self.media[session_id] = {
             "session_id": session_id, "request_id": request.get("request_id"), "kind": kind, "state": "active",

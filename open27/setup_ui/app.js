@@ -31,16 +31,20 @@
   var STEPS = [
     { key: "find", title: "Find your device", sub: "On this network" },
     { key: "pair", title: "Pair", sub: "Code on the screen" },
-    { key: "check", title: "Check what works", sub: "Capability report" },
     { key: "brain", title: "Who does the thinking", sub: "Jobs, services, privacy" },
-    { key: "test", title: "Test", sub: "Hear, see, light up" }
+    { key: "check", title: "Check", sub: "Automatic, hands-off" }
   ];
+  var STEP_INDEX = {};
+  STEPS.forEach(function (s, i) { STEP_INDEX[s.key] = i; });
 
-  var state = { step: 0, done: -1, mode: "body", dashboard: false };
+  // state.diag: the Testing & diagnostics screen, opened from the dashboard.
+  var state = { step: 0, done: -1, mode: "body", dashboard: false, diag: false };
   var data = {
     found: [], scanned: false, selected: null, pairingId: null, deviceId: null, device: null,
     capabilities: null, service: { address: "http://127.0.0.1:2727", mode: "body" },
     results: {}, answers: {}, events: [], busy: "", error: "", note: "",
+    // online: does CODIE answer right now (null until first asked). auto: the automatic checks.
+    online: null, auto: { running: false, items: [] },
     // "Who does the thinking": saved services and where each job runs. API keys are never kept here:
     // they're read from their field when a service is saved.
     brain: { loaded: false, catalog: null, thisComputer: null, services: [], status: null, draft: null,
@@ -102,9 +106,30 @@
   }
   var MOCK_CONFIRMS = { tone: ["voice.playback"], roundtrip: ["voice.capture", "voice.playback"], lights: ["lights.switch"],
                         animate: ["animation.preview"], screen: ["screen.power"], expression: ["expression.test"] };
-  // Which check can try out each capability (the "Try it" buttons on the Check step).
-  var TRY = { "voice.playback": "tone", "voice.capture": "roundtrip", "lights.switch": "lights",
-              "animation.preview": "animate", "screen.power": "screen", "expression.test": "expression" };
+  // Feature Test rows: the check that runs, the capability it shows (first one) and any others it tries out,
+  // and the picker it needs. auto: the check verifies itself, so there's no "Did it work?" question.
+  var FEATURE_TESTS = [
+    { group: "Voice", check: "tone", title: "Speaker", desc: "Plays a short, quiet tone through CODIE's speaker.", caps: ["voice.playback"] },
+    { group: "Voice", check: "roundtrip", title: "Microphone", desc: "Records 3 seconds from CODIE's microphone, then plays it back. Start talking right after pressing Run.", caps: ["voice.capture", "voice.playback"] },
+    { group: "System", check: "proactive", title: "Proactive control", auto: true, desc: "Turns CODIE's own conversation off, checks it reads back off, then restores it exactly. Open27 checks this by itself.", caps: ["system.proactive_control"] },
+    { group: "Screen", check: "screen", title: "Screen power", desc: "Turns CODIE's screen off for 2 seconds, then back on.", caps: ["screen.power"] },
+    { group: "Screen", check: "dim", title: "Brightness", desc: "Dims the screen (or brightens it, if it's already low) for 2 seconds, then puts it back.", caps: ["screen.brightness"] },
+    { group: "Screen", check: "image", title: "Show an image", desc: "Shows an Open27 test card (green and dark stripes) for 5 seconds.", caps: ["screen.image"] },
+    { group: "Character", check: "character", title: "Switch character", picker: "slot", desc: "Switches to the character you choose and waits for it to load. This one doesn't switch back: run it again with the original character to return.", caps: ["character.switch"] },
+    { group: "Character", check: "outfit", title: "Outfit", picker: "cloth", desc: "Puts on the outfit you choose for 4 seconds, then the original one again.", caps: ["character.outfit"] },
+    { group: "Lights", check: "lights", title: "Light switch", desc: "Switches all of CODIE's lights off for 3 seconds (normal and reactive), then back as they were.", caps: ["lights.switch"] },
+    { group: "Lights", check: "light_pattern", title: "Light patterns", picker: "project", desc: "Previews a light pattern for 5 seconds, then goes back to CODIE's own lights. Open27's test pattern is solid green.", caps: ["lights.projects"] },
+    { group: "Animation", check: "animate", title: "Play an animation", picker: "animation", desc: "Choose a mood or action, then an animation from CODIE's library, and play it. This also checks that the library can be searched.", caps: ["animation.preview", "animation.find"] },
+    { group: "Animation", check: "preference", title: "Animation preferences", auto: true, desc: "Tags one animation, checks the tag reads back, then removes it. Open27 checks this by itself.", caps: ["animation.preferences"] },
+    { group: "Face", check: "morph", title: "Blend shape", picker: "morph", desc: "Sets the blend shape you choose fully on for 2 seconds, then resets it.", caps: ["morph.preview"] },
+    { group: "Face", check: "expression", title: "Expression", picker: "channel", desc: "Holds the expression you choose for 3 seconds.", caps: ["expression.test"] }
+  ];
+  // Features CODIE can't do through its API: shown as not applicable with the report's reason.
+  var NO_TEST = [
+    { group: "Animation", cap: "animation.custom", title: "Custom animations" },
+    { group: "Movement", cap: "movement.rotate", title: "Rotate the base" },
+    { group: "Movement", cap: "movement.face_tracking", title: "Face tracking" }
+  ];
 
   var backend = LIVE ? {
     service: function () { return api("GET", "/v1/service"); },
@@ -115,7 +140,12 @@
     confirm: function (id, code) { return api("POST", "/v1/pairing/" + id + "/confirm", { code: code }).then(function (r) { return r.device; }); },
     capabilities: function (id) { return api("GET", "/v1/devices/" + id + "/capabilities").then(function (r) { return r.capabilities; }); },
     setMode: function (mode) { return api("PUT", "/v1/settings", { mode: mode }); },
-    check: function (id, name) { return api("POST", "/v1/devices/" + id + "/checks/" + name); },
+    check: function (id, name, params) { return api("POST", "/v1/devices/" + id + "/checks/" + name, params ? { params: params } : undefined); },
+    checkRuns: function (id) { return api("GET", "/v1/devices/" + id + "/checks").then(function (r) { return r.runs || {}; }); },
+    checkOptions: function (id, name, query) {
+      var qs = query ? "?" + Object.keys(query).map(function (k) { return encodeURIComponent(k) + "=" + encodeURIComponent(query[k]); }).join("&") : "";
+      return api("GET", "/v1/devices/" + id + "/checks/" + name + "/options" + qs);
+    },
     unpair: function (id) { return api("DELETE", "/v1/devices/" + id); },
     recordWorks: function (id, caps, works) { return api("POST", "/v1/devices/" + id + "/confirmations", { capabilities: caps, works: works }); },
     provCatalog: function (id) { return api("GET", "/v1/devices/" + id + "/provider/catalog"); },
@@ -137,6 +167,10 @@
     configurations: function () { return api("GET", "/v1/configurations"); },
     saveConfiguration: function (body) { return api("POST", "/v1/configurations", body); },
     deleteConfiguration: function (id) { return api("DELETE", "/v1/configurations/" + id); },
+    online: function (id) { return api("GET", "/v1/devices/" + id + "/online").then(function (r) { return r.online; }); },
+    setSetup: function (id, finished) { return api("PUT", "/v1/devices/" + id + "/setup", { finished: finished }); },
+    log: function (id, since) { return api("GET", "/v1/log?device_id=" + encodeURIComponent(id) + "&limit=200&since=" + (since || 0)); },
+    setLogInterval: function (n) { return api("PUT", "/v1/settings", { log_interval_s: n }); },
     health: function () { return fetch("/v1/health", { cache: "no-store" }).then(function (r) { return r.json(); }); }
   } : {
     service: function () { return wait(50, { address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }); },
@@ -185,7 +219,20 @@
       return wait(500, mockRouting());
     },
     setInCharge: function (id, who) { return wait(200, { in_charge: who, mode: who === "app" ? "body" : "provider", proactive_suspended: who === "app" }); },
-    check: function (id, name) { return wait(900, { state: "completed", confirms: MOCK_CONFIRMS[name] || [] }); },
+    check: function (id, name) { return wait(900, { state: "completed", confirms: MOCK_CONFIRMS[name] || [], auto: name === "proactive" || name === "preference" }); },
+    checkRuns: function () { return wait(60, { tone: { at: Math.round(Date.now() / 1000) - 86400 * 2, state: "completed" } }); },
+    checkOptions: function (id, name, query) {
+      var sample = {
+        character: { options: [{ value: 1, label: "1: Lilya" }, { value: 4, label: "4: ROSHIE (now)" }], "default": 1 },
+        outfit: { options: [{ value: 1, label: "Outfit 1 (now)" }, { value: 2, label: "Outfit 2" }], "default": 2 },
+        light_pattern: { options: [{ value: "open27", label: "Open27 test pattern" }], "default": "open27" },
+        animate: query && query.context ? { options: [{ value: "12", label: "spin · 2.1 s" }, { value: "40", label: "big twirl · 4.0 s" }], "default": "12" }
+          : { options: [{ value: "dance_groove", label: "dance groove (124)" }, { value: "wave", label: "wave (40)" }], "default": "dance_groove" },
+        morph: { options: [], applies: false, reason: "This character has no blend shapes" },
+        expression: { options: [{ value: "Neutral", label: "Neutral" }], "default": "Neutral" }
+      };
+      return wait(120, sample[name] || { options: [] });
+    },
     recordWorks: function (id, caps, works) {
       if (works) MOCK_CAPS.forEach(function (c) { if (caps.indexOf(c.id) >= 0) { c.status = "verified"; c.confirmed_here = true; } });
       return wait(150, { recorded: caps });
@@ -198,7 +245,19 @@
     setAutoFallback: function (on) { return wait(150, { auto_fallback: on }); },
     configurations: function () { return wait(50, { configurations: MOCK_CONFIGS }); },
     saveConfiguration: function (body) { var c = Object.assign({ id: "c" + Date.now(), problems: {} }, body); MOCK_CONFIGS.push(c); return wait(100, c); },
-    deleteConfiguration: function (id) { MOCK_CONFIGS = MOCK_CONFIGS.filter(function (c) { return c.id !== id; }); return wait(100, { deleted: true }); }
+    deleteConfiguration: function (id) { MOCK_CONFIGS = MOCK_CONFIGS.filter(function (c) { return c.id !== id; }); return wait(100, { deleted: true }); },
+    online: function () { return wait(60, true); },
+    setSetup: function (id, finished) { return wait(50, { setup_finished: finished }); },
+    log: function (id, since) {
+      var now = Date.now();
+      var sample = [
+        { id: 3, at_ms: now - 60000, level: "problem", topic: "provider.error", message: "CODIE reported an AI service error (Ollama on my PC · Language model): NETWORK_ERROR dial tcp: i/o timeout", details: { occurred_at_ms: now - 61000 } },
+        { id: 2, at_ms: now - 300000, level: "info", topic: "provider.applied", message: "New routing applied to CODIE", details: {} },
+        { id: 1, at_ms: now - 900000, level: "info", topic: "service.started", message: "Open27 started; entries resume from here", details: {} }];
+      return wait(80, { entries: sample.filter(function (e) { return e.id > (since || 0); }), interval_s: 30 });
+    },
+    setLogInterval: function (n) { return wait(80, { log_interval_s: n }); },
+    health: function () { return wait(40, { ok: true }); }
   };
 
   function run(label, promise) {
@@ -236,16 +295,25 @@
       '<button class="btn primary" data-act="next" type="button"' + (disabled || data.busy ? " disabled" : "") + ">" + nextLabel + "</button></div>";
   }
 
-  // "Run" button and "Did it work?" question, shared by the Check and Test steps.
+  // CODIE stopped answering: buttons that need the device are disabled with this reason.
+  function offline() { return !!data.deviceId && data.online === false; }
+  var OFFLINE_REASON = "CODIE isn't reachable right now";
+  function deviceAttrs(extraDisabled) {
+    if (offline()) return ' disabled title="' + OFFLINE_REASON + '"';
+    return extraDisabled ? " disabled" : "";
+  }
+
+  // "Run" button and "Did it work?" question for the per-feature tests.
   function tryButton(check, label) {
     var r = data.results[check];
     return '<button class="btn ghost" type="button" data-check="' + check + '" style="min-height:32px;padding:0 12px"' +
-      (r === "running" ? " disabled" : "") + ">" + (r === "running" ? "Running…" : label || "Try it") + "</button>";
+      deviceAttrs(r === "running") + ">" + (r === "running" ? "Running…" : label || "Try it") + "</button>";
   }
   function verdict(check) {
     var r = data.results[check];
     if (!r || r === "running") return "";
     if (r.state !== "completed") return '<span class="result fail">' + esc(r.error ? r.error.message : r.state) + "</span>";
+    if (r.auto) return '<span class="result ok">Passed</span>';
     if (data.answers[check] === true) return '<span class="result ok">Confirmed</span>';
     if (data.answers[check] === false) return '<span class="result fail">Noted: didn\'t work</span>';
     return '<span class="row" style="gap:6px"><span class="muted" style="font-size:12.5px">Did it work?</span>' +
@@ -306,60 +374,337 @@
         (data.pairingId ? "" : '<div class="row"><button class="btn ghost" type="button" data-act="restart-pairing">Show a new code</button></div>') +
         "</div></div>" + nav("Pair", !data.pairingId);
     },
-    check: function () {
-      var caps = data.capabilities || [];
-      if (!caps.length) {
-        return header(2, "Check what works", "Reading what this CODIE can do…") + messages() +
-          '<div class="panel"><div class="panel-body"><p class="muted" style="margin:0">Reading the capability report…</p></div></div>' + nav("Continue", true);
-      }
-      var ready = caps.filter(function (c) { return c.status === "verified"; });
-      var unconfirmed = caps.filter(function (c) { return c.status === "documented_untested"; });
-      var unavailable = caps.filter(function (c) { return c.status === "unsupported"; });
-
-      function badge(c, extra) {
-        var cls = STATUS_CLASS[c.status] || "untested";
-        var state = c.confirmed_here ? "Confirmed on this device" : cls === "verified" ? "Ready" : cls === "untested" ? "Not confirmed yet" : "Not available";
-        return '<div class="cap ' + cls + '" title="' + esc(c.notes || "") + '"><span class="badge" aria-hidden="true"></span><span style="display:grid;gap:4px">' +
-          '<span class="name">' + esc(CAP_NAMES[c.id] || c.id) + '</span><span class="state">' + state + "</span>" +
-          '<span class="muted" style="font-size:12.5px;line-height:1.35">' + esc(c.description || "") + "</span>" + (extra || "") + "</span></div>";
-      }
-      function tryControls(c) {
-        var check = TRY[c.id];
-        if (!check) return '<span class="muted" style="font-size:12px">No quick test yet</span>';
-        return '<span class="row" style="gap:8px;margin-top:4px">' + tryButton(check) + verdict(check) + "</span>";
-      }
-      return header(2, "Check what works",
-        "This is what Open27 can do with your CODIE. Features marked “not confirmed yet” are in CODE27's documentation but haven't been checked on a real device. Try them here; your answers are remembered for this device.") +
-        messages() +
-        '<div class="panel sm"><div class="panel-body row" style="gap:28px">' +
-        '<div class="stat"><span class="v">' + ready.length + '</span><span class="k">Ready</span></div>' +
-        '<div class="stat"><span class="v">' + unconfirmed.length + '</span><span class="k">Not confirmed yet</span></div>' +
-        '<div class="stat"><span class="v">' + unavailable.length + '</span><span class="k">Not available</span></div></div></div>' +
-        (ready.length ? '<div class="cap-group"><h3>Ready to use</h3><div class="caps">' + ready.map(function (c) { return badge(c); }).join("") + "</div></div>" : "") +
-        (unconfirmed.length ? '<div class="cap-group"><h3>Not confirmed yet: try them</h3><div class="caps">' +
-          unconfirmed.map(function (c) { return badge(c, tryControls(c)); }).join("") + "</div></div>" : "") +
-        (unavailable.length ? '<div class="cap-group"><h3>Not available</h3><p class="muted" style="margin:0 0 8px;font-size:13.5px">' +
-          unavailable.map(function (c) { return esc(CAP_NAMES[c.id] || c.id) + (c.notes ? " (" + esc(c.notes) + ")" : ""); }).join(" · ") + "</p></div>" : "") +
-        nav("Continue");
-    },
     brain: function () { return brainView(); },
-    test: function () {
-      function tile(title, desc, check) {
-        var r = data.results[check];
-        var note = r && r.data && r.data.name ? "Played: " + r.data.name + (r.data.context ? " (" + r.data.context + ")" : "") : "";
-        return '<div class="panel test-tile"><div class="panel-body"><h3>' + title + '</h3><p class="muted" style="margin:0;font-size:13.5px">' + desc + "</p>" +
-          '<div class="row" style="justify-content:space-between;gap:10px">' + tryButton(check, "Run") + verdict(check) + "</div>" +
-          (note ? '<p class="muted mono" style="margin:0;font-size:12px">' + esc(note) + "</p>" : "") + "</div></div>";
-      }
-      return header(4, "Test it", "A few quick checks on the real device. Each one is safe and puts everything back afterwards. Tell us whether it worked; your answers fill in “Check what works”.") + messages() +
-        '<div class="grid-2">' +
-        tile("Play a tone", "A short, quiet tone through CODIE's speaker.", "tone") +
-        tile("Record and play back", "Records 3 seconds from CODIE's microphone, then plays it back. Start talking right after pressing Run.", "roundtrip") +
-        tile("Blink the lights", "Switches CODIE's lights off for a moment, then back on.", "lights") +
-        tile("Move", "Plays a distinctive animation, like a dance or a spin.", "animate") +
-        "</div>" + nav("Finish setup");
+    check: function () {
+      var a = data.auto, items = a.items;
+      var requiredFail = items.some(function (i) { return i.required && i.state === "fail"; });
+      var otherFail = items.some(function (i) { return !i.required && i.state === "fail"; });
+      var done = !a.running && items.length > 0;
+      var outcome = !done ? "" : requiredFail
+        ? '<div class="notice error"><span><b>Setup can\'t finish yet.</b> Open27 can\'t work with CODIE until the checks marked as needed pass.</span></div>'
+        : otherFail
+        ? '<div class="notice warn"><span><b>Almost there.</b> CODIE works, but something it depends on didn\'t pass. Fix it in “Who does the thinking”, or finish now and come back to it from Testing &amp; diagnostics.</span></div>'
+        : '<div class="notice ok"><span><b>Everything checks out.</b></span></div>';
+      var actions = '<div class="row" style="justify-content:space-between">' +
+        '<button class="btn ghost" data-act="back" type="button">Back</button><div class="row">' +
+        '<button class="btn ghost" type="button" data-act="auto-run"' + (a.running ? " disabled" : "") + ">Run checks again</button>" +
+        (done && otherFail && !requiredFail ? '<button class="btn ghost" type="button" data-act="b-goto">Back to Who does the thinking</button>' : "") +
+        '<button class="btn primary" type="button" data-act="next"' + (!done || requiredFail || data.busy ? " disabled" : "") + ">" +
+        (done && otherFail ? "Finish anyway" : "Finish setup") + "</button></div></div>";
+      return header(STEP_INDEX.check, "Check",
+        "Open27 checks that everything is in place. Nothing here makes a sound, moves CODIE or records anything. To try each feature yourself, use Testing &amp; diagnostics on the dashboard.") +
+        messages() + autoPanel() + outcome + actions;
     }
   };
+
+  /* ----- automatic checks: the Check step and the diagnostics panel ----- */
+  function autoPanel(withRerun) {
+    var a = data.auto;
+    var rows = a.items.map(function (i) {
+      var mark = i.state === "pass" ? '<span class="result ok">Passed</span>' : i.state === "fail" ? '<span class="result fail">Failed</span>' :
+        '<span class="muted small">Checking…</span>';
+      return '<div class="auto-row ' + i.state + '"><div class="svc-main"><div class="row" style="gap:8px"><b>' + esc(i.label) + "</b>" +
+        (i.required ? '<span class="tag">Needed</span>' : "") + "</div>" +
+        (i.detail ? '<span class="muted small">' + esc(i.detail) + "</span>" : "") +
+        (i.state === "fail" && i.hint ? '<span class="small fail-text">' + esc(i.hint) + "</span>" : "") + "</div>" + mark + "</div>";
+    }).join("");
+    return '<div class="panel"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Automatic checks</h2>' +
+      (withRerun ? '<button class="btn ghost" type="button" data-act="auto-run"' + (data.auto.running ? " disabled" : "") + ">Run checks again</button>" : "") + "</div>" +
+      (rows || '<p class="muted" style="margin:0">Not run yet.</p>') + "</div></div>";
+  }
+
+  function runAutoChecks() {
+    var id = data.deviceId, a = data.auto;
+    if (!id || a.running) return Promise.resolve();
+    a.running = true;
+    a.items = [
+      { id: "codie", label: "CODIE answers", required: true, state: "running" },
+      { id: "report", label: "Capability report reads back", required: true, state: "running" },
+      { id: "service", label: "Open27 service is healthy", state: "running" },
+      { id: "brightness", label: "Screen brightness reads back", state: "running" },
+      { id: "library", label: "Animation library reads back", state: "running" }
+    ];
+    render();
+    function item(key) { return a.items.filter(function (i) { return i.id === key; })[0]; }
+    function settle(key, ok, detail, hint) {
+      var i = item(key); if (!i) return;
+      i.state = ok ? "pass" : "fail"; i.detail = detail || ""; i.hint = hint || ""; render();
+    }
+    var timeout = function (p, ms) { return Promise.race([p, wait(ms).then(function () { throw new Error("No answer within " + Math.round(ms / 1000) + " s"); })]); };
+    var NOT_ON = "Is CODIE on, and on the same network as this computer?";
+
+    var codie = timeout(backend.online(id), 10000).then(function (on) {
+      data.online = !!on;
+      settle("codie", on, on ? "A signed request came back." : "", NOT_ON);
+    }, function (err) { data.online = false; settle("codie", false, err.message, NOT_ON); });
+    var report = timeout(backend.capabilities(id), 15000).then(function (caps) {
+      data.capabilities = caps;
+      var ready = caps.filter(function (c) { return c.status === "verified"; }).length;
+      settle("report", true, ready + " of " + caps.length + " features ready");
+    }, function (err) { settle("report", false, err.message, NOT_ON); });
+    var service = timeout(backend.health(), 5000).then(function (h) {
+      settle("service", !!(h && h.ok), h && h.ok ? "Running" + (h.version ? " version " + h.version : "") : "", "Restart Open27 from its menu.");
+    }, function (err) { settle("service", false, err.message, "Restart Open27 from its menu."); });
+    var reads = ["brightness", "library"].map(function (name) {
+      return timeout(backend.check(id, name), name === "library" ? 45000 : 15000).then(function (r) {
+        var d = r.data || {};
+        var detail = name === "brightness" ? (d.level != null ? "Level " + d.level : "") : (d.entries ? d.entries + " animations" : "");
+        settle(name, r.state === "completed", r.state === "completed" ? detail : (r.error && r.error.message) || r.state);
+      }, function (err) { settle(name, false, err.message); });
+    });
+    // Each AI service a job is routed to: CODIE's own connection test.
+    var services = timeout(backend.routing(id), 10000).then(function (st) {
+      data.brain.status = st;
+      var seen = {}, jobsBy = {};
+      (st.routes || []).forEach(function (r) {
+        if (r.target !== "provider" || !r.service_id) return;
+        if (!seen[r.service_id]) { seen[r.service_id] = r.service_name || "A service"; jobsBy[r.service_id] = []; }
+        jobsBy[r.service_id].push(JOB_BY_ID[r.capability] ? JOB_BY_ID[r.capability].plain : r.capability);
+      });
+      return Promise.all(Object.keys(seen).map(function (sid) {
+        var key = "svc-" + sid;
+        a.items.push({ id: key, label: seen[sid] + " answers CODIE", state: "running", detail: "Used for " + jobsBy[sid].join(", ") });
+        render();
+        return timeout(backend.testService(id, sid), 30000).then(function (r) {
+          var t = r.test || {};
+          settle(key, !!t.ok, t.ok ? "Used for " + jobsBy[sid].join(", ") + " · " + (t.models || []).length + " models" : t.error || "",
+                 t.hint || "Start the service, or choose another one for these jobs in “Who does the thinking”.");
+        }, function (err) { settle(key, false, err.message, "Start the service, or choose another one in “Who does the thinking”."); });
+      }));
+    }, function () {});
+    return Promise.all([codie, report, service, services].concat(reads)).then(function () {
+      a.running = false; a.at = Date.now(); render();
+    });
+  }
+
+  /* ----- Testing & diagnostics (from the dashboard): Feature Test rows and diagnostics ----- */
+  // Picker choices per check, from the service: { options: [{value, label}], default, applies, reason }.
+  data.options = {};
+  data.picks = {};
+
+  function capById() {
+    var byId = {};
+    (data.capabilities || []).forEach(function (c) { byId[c.id] = c; });
+    return byId;
+  }
+
+  // Why a row doesn't apply right now, or "" when it does.
+  function notApplicable(t) {
+    var c = capById()[t.caps[0]];
+    if (c && c.status === "unsupported") return c.notes || "Not available on this CODIE";
+    if (t.check === "proactive" && inCharge() === "app")
+      return "Your app orchestrates, so Open27 is already holding CODIE's own conversation off.";
+    var o = data.options[t.check];
+    if (o && o.applies === false) return o.reason || "Doesn't apply to the current character";
+    return "";
+  }
+
+  // ok (works), fail (didn't), unknown (not tested), na (doesn't apply).
+  function rowStatus(t) {
+    if (notApplicable(t)) return "na";
+    var r = data.results[t.check];
+    if (r && r !== "running") {
+      if (r.state !== "completed") return "fail";
+      if (r.auto) return "ok";
+    }
+    if (data.answers[t.check] === true) return "ok";
+    if (data.answers[t.check] === false) return "fail";
+    var c = capById()[t.caps[0]];
+    if (!c) return "unknown";
+    if (c.confirmed_here === true) return "ok";
+    if (c.confirmed_here === false) return "fail";
+    return c.status === "verified" ? "ok" : "unknown";
+  }
+  var STATUS_LABEL = { ok: "Works", fail: "Didn't work", unknown: "Not tested yet", na: "Doesn't apply" };
+  var STATUS_GLYPH = { ok: "", fail: "&#10005;", unknown: "?", na: "&#8211;" };
+  function indicator(st) {
+    return '<span class="ft-ind ' + st + '" role="img" aria-label="' + STATUS_LABEL[st] + '" title="' + STATUS_LABEL[st] + '">' + STATUS_GLYPH[st] + "</span>";
+  }
+
+  function pickerFor(t) {
+    if (!t.picker) return "";
+    var o = data.options[t.check];
+    if (!o) return '<span class="muted small">Loading choices…</span>';
+    if (o.applies === false) return "";
+    function select(key, opts, current, label) {
+      return '<select class="input ft-pick" data-pick="' + key + '" aria-label="' + label + '"' + deviceAttrs() + ">" +
+        opts.map(function (x) {
+          return '<option value="' + esc(x.value) + '"' + (String(x.value) === String(current) ? " selected" : "") + ">" + esc(x.label) + "</option>";
+        }).join("") + "</select>";
+    }
+    if (t.check === "animate") {
+      var list = data.options.animateList;
+      return select("animateContext", o.options || [], data.picks.animateContext, "Mood or action") +
+        (list ? (list.options.length ? select("animate", list.options, data.picks.animate, "Animation") : '<span class="muted small">None in this group</span>')
+              : '<span class="muted small">Loading…</span>');
+    }
+    if (!(o.options || []).length) return "";
+    return select(t.check, o.options, data.picks[t.check], t.title);
+  }
+
+  function featureRow(t) {
+    var na = notApplicable(t), st = rowStatus(t), r = data.results[t.check];
+    var note = r && r !== "running" && r.data ? (r.data.note || (r.data.name ? "Played: " + r.data.name + (r.data.context ? " (" + r.data.context.replace(/_/g, " ") + ")" : "") : "") ||
+      (r.data.channel ? "Channel: " + r.data.channel : "") || (r.data.morph != null ? "Blend shape: " + r.data.morph : "")) : "";
+    var past = (data.lastRuns || {})[t.check];
+    var at = r && r.at ? r.at : past && past.at ? past.at * 1000 : 0;
+    var stamp = at ? '<span class="muted small">Last tested ' + esc(when(at)) + "</span>" : "";
+    return '<div class="ft-row ' + st + '">' + indicator(st) +
+      '<div class="ft-main"><div class="row" style="gap:10px"><b>' + esc(t.title) + "</b>" + stamp + "</div>" +
+      '<p class="muted small ft-desc">' + esc(t.desc) + "</p>" +
+      (na ? '<p class="small ft-na">' + esc(na) + "</p>" : "") +
+      (note ? '<p class="muted mono small ft-note">' + esc(note) + "</p>" : "") + "</div>" +
+      '<div class="ft-act">' + (na ? "" : pickerFor(t) + tryButton(t.check, "Run") + verdict(t.check)) + "</div></div>";
+  }
+  function noTestRow(n) {
+    var c = capById()[n.cap];
+    return '<div class="ft-row na">' + indicator("na") + '<div class="ft-main"><b>' + esc(n.title) + "</b>" +
+      '<p class="muted small ft-desc">' + esc((c && c.notes) || "Not available through CODIE's API") + "</p></div><div class=\"ft-act\"></div></div>";
+  }
+
+  function diagView() {
+    var groups = [];
+    FEATURE_TESTS.forEach(function (t) { if (groups.indexOf(t.group) < 0) groups.push(t.group); });
+    NO_TEST.forEach(function (n) { if (groups.indexOf(n.group) < 0) groups.push(n.group); });
+    var rows = groups.map(function (g) {
+      return '<h3 class="ft-group">' + esc(g) + "</h3>" +
+        FEATURE_TESTS.filter(function (t) { return t.group === g; }).map(featureRow).join("") +
+        NO_TEST.filter(function (n) { return n.group === g; }).map(noTestRow).join("");
+    }).join("");
+    var legend = '<div class="row ft-legend">' + ["ok", "fail", "unknown", "na"].map(function (s) {
+      return '<span class="row" style="gap:6px">' + indicator(s) + '<span class="muted small">' + STATUS_LABEL[s] + "</span></span>";
+    }).join("") + "</div>";
+    var errPanel = logPanel();
+    return '<div><p class="eyebrow">Testing &amp; diagnostics</p><h1>Test ' + esc((data.device && data.device.name) || "CODIE") + '</h1><p class="lede">' +
+      "Run any test as often as you like. Each one puts back what it changed, except switching character. Your answers are remembered for this device.</p></div>" +
+      messages() + offlineNotice() +
+      '<div class="panel"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Feature Test</h2>' + legend + "</div>" +
+      rows + "</div></div>" +
+      '<h2 style="margin:0">Diagnostics</h2>' + autoPanel(true) + errPanel +
+      '<div class="row"><button class="btn primary" type="button" data-act="diag-close">Back to dashboard</button></div>';
+  }
+
+  /* ----- activity log (kept by the service) ----- */
+  data.log = { entries: [], lastId: 0, problemsOnly: false, interval: 30, loaded: false };
+  var logTimer = null;
+
+  // "14:05" today, "Nov 28, 14:05" otherwise.
+  function when(ms) {
+    var d = new Date(ms);
+    return new Date().toDateString() === d.toDateString() ? clock(ms)
+      : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", " + clock(ms);
+  }
+  function logTime(ms) {
+    var d = new Date(ms), today = new Date().toDateString() === d.toDateString();
+    return (today ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " ") + clock(ms) +
+      ":" + ("0" + d.getSeconds()).slice(-2);
+  }
+  function logRows(entries) {
+    return entries.map(function (e) {
+      var d = e.details || {};
+      var extra = e.topic === "provider.error" && d.occurred_at_ms ? "CODIE's time: " + new Date(d.occurred_at_ms).toLocaleString() : "";
+      return '<div class="log-row ' + esc(e.level) + '"><span class="tag mono">' + esc(logTime(e.at_ms)) + "</span>" +
+        '<span class="log-msg">' + esc(e.message) + (extra ? '<span class="muted small"> · ' + esc(extra) + "</span>" : "") + "</span></div>";
+    }).join("");
+  }
+  function logPanel() {
+    var L = data.log;
+    var list = L.problemsOnly ? L.entries.filter(function (e) { return e.level !== "info"; }) : L.entries;
+    return '<div class="panel"><div class="panel-body stack">' +
+      '<div class="row" style="justify-content:space-between;align-items:flex-start"><div><h2 style="margin:0">Activity log</h2>' +
+      '<p class="muted small" style="margin:4px 0 0">What Open27 saw happen, kept on this computer. CODIE\'s AI service errors appear as CODIE reports them.</p></div>' +
+      '<div class="row" style="gap:14px"><label class="row check-row"><input type="checkbox" data-act="log-problems"' + (L.problemsOnly ? " checked" : "") + "> Problems only</label>" +
+      '<label class="row log-interval">Check for new entries every <input id="log-interval" class="input mono" type="number" min="1" step="1" value="' +
+      L.interval + '" aria-label="Seconds between checks"> s</label></div></div>' +
+      (!L.loaded ? '<p class="muted small" style="margin:0">Reading…</p>'
+        : list.length ? '<div class="log-list">' + logRows(list.slice(0, 200)) + "</div>"
+        : '<p class="muted small" style="margin:0">' + (L.problemsOnly ? "No problems recorded." : "Nothing recorded yet.") + "</p>") +
+      "</div></div>";
+  }
+  function pollLog() {
+    if (!data.deviceId) return Promise.resolve();
+    return backend.log(data.deviceId, data.log.lastId).then(function (r) {
+      var fresh = r.entries || [];
+      data.log.interval = r.interval_s || data.log.interval;
+      if (fresh.length) {
+        data.log.entries = fresh.concat(data.log.entries).slice(0, 500);
+        data.log.lastId = fresh[0].id;
+      }
+      var changed = !data.log.loaded || fresh.length;
+      data.log.loaded = true;
+      var typing = document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+      if (changed && !typing && (state.diag || state.dashboard)) render();
+    }, function () {});
+  }
+  function watchLog() {
+    if (logTimer) clearTimeout(logTimer);
+    (function tick() {
+      pollLog().then(function () { logTimer = setTimeout(tick, Math.max(1, data.log.interval) * 1000); });
+    })();
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target.id === "log-interval") {
+      var n = Math.round(+e.target.value);
+      if (!(n >= 1)) { e.target.value = data.log.interval; return; }
+      backend.setLogInterval(n).then(function (r) { data.log.interval = r.log_interval_s || n; watchLog(); render(); },
+        function (err) { data.error = err.message; render(); });
+    } else if (e.target.dataset && e.target.dataset.act === "log-problems") {
+      data.log.problemsOnly = e.target.checked; render();
+    }
+  });
+
+  function loadOptions(name, query) {
+    if (!data.deviceId) return Promise.resolve();
+    return backend.checkOptions(data.deviceId, name, query).then(function (o) {
+      if (name === "animate" && query && query.context) {
+        data.options.animateList = o;
+        data.picks.animate = o["default"];
+      } else {
+        data.options[name] = o;
+        if (name === "animate") {
+          data.picks.animateContext = o["default"];
+          if (o["default"]) loadOptions("animate", { context: o["default"] });
+        } else data.picks[name] = o["default"];
+      }
+      render();
+    }, function () {});
+  }
+
+  function checkParams(name) {
+    var v = data.picks;
+    if (name === "character") return { slot: +v.character };
+    if (name === "outfit") return { cloth: +v.outfit };
+    if (name === "light_pattern") return { project: v.light_pattern };
+    if (name === "animate") return v.animate ? { animation_id: v.animate, context: v.animateContext } : null;
+    if (name === "morph") return { morph: +v.morph };
+    if (name === "expression") return { channel: v.expression };
+    return null;
+  }
+
+  document.addEventListener("change", function (e) {
+    var sel = e.target.closest && e.target.closest("[data-pick]");
+    if (!sel) return;
+    var key = sel.dataset.pick;
+    data.picks[key] = sel.value;
+    if (key === "animateContext") { data.options.animateList = null; render(); loadOptions("animate", { context: sel.value }); }
+  });
+
+  function openDiag() {
+    state.diag = true; data.error = ""; render(); window.scrollTo(0, 0);
+    if (!data.deviceId) return;
+    refreshCapabilities();
+    watchLog();
+    backend.checkRuns(data.deviceId).then(function (runs) { data.lastRuns = runs; render(); }, function () {});
+    FEATURE_TESTS.forEach(function (t) { if (t.picker) loadOptions(t.check); });
+    if (!data.brain.status) backend.routing(data.deviceId).then(function (st) { data.brain.status = st; render(); }, function () {});
+    if (!data.auto.items.length) runAutoChecks();
+  }
+
+  function offlineNotice() {
+    if (!offline()) return "";
+    return '<div class="notice error" role="alert"><span><b>' + esc((data.device && data.device.name) || "CODIE") + " isn't reachable.</b> " +
+      "Check that it's on and on the same network as this computer. This page notices by itself when it's back.</span></div>";
+  }
 
   /* ----- who does the thinking: saved services, jobs routed to them ----- */
   var JOBS = [
@@ -725,7 +1070,7 @@
           (s.relay && s.relay_address ? " · CODIE uses " + s.relay_address : "")) + "</span>" +
         (t && !t.ok ? '<span class="small fail-text">' + esc(t.hint || t.error || "") + "</span>" : "") + "</div>" +
         '<div class="row svc-actions">' + test +
-        (data.deviceId ? '<button class="btn ghost sm-btn" type="button" data-act="b-test" data-service="' + esc(s.id) + '">Test</button>' : "") +
+        (data.deviceId ? '<button class="btn ghost sm-btn" type="button" data-act="b-test" data-service="' + esc(s.id) + '"' + deviceAttrs() + ">Test</button>" : "") +
         '<button class="btn ghost sm-btn" type="button" data-act="b-edit" data-service="' + esc(s.id) + '">Edit</button>' +
         '<button class="btn ghost sm-btn" type="button" data-act="b-delete" data-service="' + esc(s.id) + '">Delete</button></div></div>';
     }).join("");
@@ -783,20 +1128,20 @@
   function brainView() {
     var b = data.brain;
     var lede = "CODIE has four AI jobs. Out of the box all four run in CODE27's cloud. Add the services you want, then click a job to choose where it runs.";
-    if (!b.loaded) return header(3, "Who does the thinking?", lede) + messages() + nav("Continue", true);
+    if (!b.loaded) return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + nav("Continue", true);
     var changes = changedJobs(), pv = privacyOf(b.draft), s = b.status || {};
     var answer = b.worked === true ? '<span class="result ok">Confirmed</span>' : b.worked === false ? '<span class="result fail">Noted: didn\'t work</span>' :
       '<span class="row" style="gap:6px;display:inline-flex"><span class="muted">Did it answer?</span>' +
       '<button class="btn ghost" type="button" data-act="b-yes" style="min-height:30px;padding:0 10px">Yes</button>' +
       '<button class="btn ghost" type="button" data-act="b-no" style="min-height:30px;padding:0 10px">No</button></span>';
     var actions = '<div class="row">' +
-      '<button class="btn primary" type="button" data-act="b-apply"' + ((!changes.length && !(b.draftOrch && b.draftOrch !== inCharge())) || data.busy || !data.deviceId ? " disabled" : "") + ">Apply to CODIE</button>" +
-      '<button class="btn ghost" type="button" data-act="b-test-all"' + (data.busy || !data.deviceId ? " disabled" : "") + ">Test services</button>" +
-      (s.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + (data.busy ? " disabled" : "") + ">Put everything back</button>" : "") +
+      '<button class="btn primary" type="button" data-act="b-apply"' + deviceAttrs((!changes.length && !(b.draftOrch && b.draftOrch !== inCharge())) || data.busy || !data.deviceId) + ">Apply to CODIE</button>" +
+      '<button class="btn ghost" type="button" data-act="b-test-all"' + deviceAttrs(data.busy || !data.deviceId) + ">Test services</button>" +
+      (s.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + deviceAttrs(data.busy) + ">Put everything back</button>" : "") +
       (changes.length ? '<span class="tag">' + changes.length + " change" + (changes.length > 1 ? "s" : "") + " not applied</span>" : "") + "</div>" +
       (s.applied && !changes.length ? '<p style="margin:0">Say something to CODIE. ' + answer + "</p>" : "") +
       (s.applied ? '<p class="muted small" style="margin:0">Open27 saved CODIE\'s original settings before the first change. “Put everything back” restores them exactly.</p>' : "");
-    return header(3, "Who does the thinking?", lede) + messages() + servicesPanel() +
+    return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + servicesPanel() +
       '<div class="panel diagram-panel"><div class="panel-body"><div class="diagram-scroll">' + diagramSvg() + "</div>" +
       '<div class="legend"><span><i class="lg code27"></i>CODE27 cloud</span><span><i class="lg local"></i>On your network</span><span><i class="lg outside"></i>Outside service</span>' +
       '<span><i class="lg app"></i>Your app</span><span class="muted">Click a job to choose where it runs</span></div></div></div>' +
@@ -1045,19 +1390,25 @@
       ? '<div class="panel sm"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h3 style="margin:0">Where CODIE\'s AI jobs run</h3>' +
         (pv ? '<span class="tag' + (pv.level === "private" ? " accent" : "") + '">' + (pv.level === "private" ? "Private" : pv.level === "code27" ? "CODE27 cloud" : "Partly private") + "</span>" : "") + "</div>" +
         '<ul class="job-list">' + brainSummaryText(ps).map(function (line) { return "<li>" + esc(line) + "</li>"; }).join("") + "</ul>" +
-        '<div class="row"><button class="btn ghost" type="button" data-act="b-goto">Change</button>' +
-        (ps.applied ? '<button class="btn ghost" type="button" data-act="b-restore">Put everything back</button>' : "") + "</div></div></div>" : "";
-    return '<div><p class="eyebrow">Ready</p><h1>' + esc(d.name || "CODIE") + ' is connected</h1><p class="lede">' + lede + "</p></div>" +
-      messages() + healthPanel(false) + brainPanel + keepRunningPanel() +
+        '<div class="row"><button class="btn ghost" type="button" data-act="b-goto"' + deviceAttrs() + ">Change</button>" +
+        (ps.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + deviceAttrs() + ">Put everything back</button>" : "") + "</div></div></div>" : "";
+    var off = offline();
+    return '<div><p class="eyebrow">' + (off ? "Not reachable" : "Ready") + "</p><h1>" + esc(d.name || "CODIE") + (off ? " isn't reachable" : " is connected") +
+      '</h1><p class="lede">' + (off ? "Open27 is running, but CODIE stopped answering at " + esc(d.host || "its address") + ". Check that it's on and on the same network as this computer. This page notices by itself when it's back."
+        : lede) + "</p></div>" +
+      messages() +
+      '<div class="row"><button class="btn primary" type="button" data-act="diag-open">Testing &amp; diagnostics</button>' +
+      '<span class="muted small">Try each feature, re-run the automatic checks, see CODIE\'s latest errors.</span></div>' +
+      healthPanel(false) + brainPanel + keepRunningPanel() +
       '<div class="stats">' +
-      '<div class="panel sm"><div class="panel-body stat"><span class="v">' + (d.online === false ? "Offline" : "Online") + '</span><span class="k">' + esc(d.host || "Device") + "</span></div></div>" +
+      '<div class="panel sm"><div class="panel-body stat"><span class="v">' + (off ? "Offline" : data.online === null && d.online === false ? "Offline" : "Online") + '</span><span class="k">' + esc(d.host || "Device") + "</span></div></div>" +
       '<div class="panel sm"><div class="panel-body stat"><span class="v">' + verified + " / " + caps.length + '</span><span class="k">Verified features</span></div></div>' +
       '<div class="panel sm"><div class="panel-body stat"><span class="v">' + (inCharge() === "app" ? "Your app" : "CODIE") + '</span><span class="k">Orchestrator</span></div></div>' +
       '<div class="panel sm"><div class="panel-body stat"><span class="v mono" style="font-size:18px">' + esc(data.service.address.replace(/^https?:\/\//, "")) + '</span><span class="k">Service</span></div></div></div>' +
       '<div class="panel"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h2>Recent events</h2><span class="tag accent">' + (LIVE ? "Live" : "Sample") + "</span></div>" +
-      (data.events.length ? data.events.map(function (e) {
-        return '<div class="row mono muted" style="gap:14px"><span class="tag">' + esc(e.time) + "</span>" + esc(e.text) + "</div>";
-      }).join("") : '<p class="muted" style="margin:0">Waiting for events… talk to CODIE or run a test.</p>') +
+      (data.log.entries.length ? '<div class="log-list">' + logRows(data.log.entries.slice(0, 8)) + "</div>" +
+        '<p class="muted small" style="margin:0">The full log is in Testing &amp; diagnostics.</p>'
+        : '<p class="muted" style="margin:0">' + (data.log.loaded ? "Nothing recorded yet. Run a test or change where a job runs." : "Reading…") + "</p>") +
       '</div></div><div class="row" style="justify-content:space-between"><div class="row"><button class="btn ghost" type="button" data-act="restart">Run setup again</button>' +
       '<button class="btn ghost" type="button" data-act="unpair">Unpair</button></div>' +
       '<button class="btn ghost" type="button" data-act="stop" title="Stops the Open27 service on this computer">Stop Open27</button></div>';
@@ -1067,11 +1418,12 @@
     renderTrack();
     var pill = $("#device-status");
     var paired = !!data.deviceId;
-    pill.className = "status-pill" + (paired ? " online" : data.selected ? " warn" : "");
-    $(".txt", pill).textContent = paired ? ((data.device && data.device.name) || "CODIE") + " online" : data.selected ? "Not paired" : "No device";
+    var name = (data.device && data.device.name) || "CODIE";
+    pill.className = "status-pill" + (offline() ? " warn" : paired ? " online" : data.selected ? " warn" : "");
+    $(".txt", pill).textContent = offline() ? name + " offline" : paired ? name + " online" : data.selected ? "Not paired" : "No device";
     var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#code") ? Array.prototype.indexOf.call($("#code").children, document.activeElement) : -1;
     var codes = $("#code") ? Array.prototype.map.call($("#code").children, function (i) { return i.value; }) : null;
-    view.innerHTML = '<div class="stack">' + (state.dashboard ? dashboard() : VIEWS[STEPS[state.step].key]()) + "</div>";
+    view.innerHTML = '<div class="stack">' + (state.diag ? diagView() : state.dashboard ? dashboard() : VIEWS[STEPS[state.step].key]()) + "</div>";
     if ($("#code")) {
       var inputs = $("#code").children;
       if (codes) Array.prototype.forEach.call(inputs, function (input, i) { input.value = codes[i] || ""; });
@@ -1099,20 +1451,30 @@
     if (!data.deviceId) return Promise.resolve();
     return run("Reading the capability report", backend.capabilities(data.deviceId)).then(function (caps) { data.capabilities = caps; render(); });
   }
+  // The same, without the busy notice (Feature Test refreshes it after each answer).
+  function refreshCapabilities() {
+    if (!data.deviceId) return;
+    backend.capabilities(data.deviceId).then(function (caps) { data.capabilities = caps; render(); }, function () {});
+  }
 
   function enter(step) {
-    state.step = step; state.dashboard = false; data.error = ""; render();
+    state.step = step; state.dashboard = false; state.diag = false; data.error = ""; render();
     if (STEPS[step].key === "find" && !data.scanned) scan();
     if (STEPS[step].key === "pair" && !data.pairingId && data.selected && !data.selected.paired_device_id) startPairing().catch(function () {});
-    if (STEPS[step].key === "check" && !data.capabilities) loadCapabilities().catch(function () {});
+    if (data.deviceId) watchOnline();
+    if (STEPS[step].key === "check") runAutoChecks();
     if (STEPS[step].key === "brain" && !data.brain.loaded) loadBrain().catch(function () {});
   }
 
-  function finishSetup() {
-    state.done = STEPS.length - 1; state.dashboard = true;
-    try { localStorage.setItem("open27-setup-done", "1"); } catch (e) {}
+  // record: tell the service setup finished for this device (not needed when the service already said so).
+  function finishSetup(record) {
+    state.done = STEPS.length - 1; state.dashboard = true; state.diag = false;
+    if (record && data.deviceId) backend.setSetup(data.deviceId, true).catch(function (err) { data.error = err.message; render(); });
     render();
+    watchOnline();
+    watchLog();
     openEvents();
+    if (data.deviceId && !data.capabilities) loadCapabilities().catch(function () {});
     if (data.deviceId) Promise.all([backend.services(), backend.provCatalog(data.deviceId), backend.routing(data.deviceId)]).then(function (r) {
       data.brain.services = r[0].services || []; data.brain.catalog = r[1].providers || []; data.brain.status = r[2];
       if (!data.brain.draft || !changedJobs().length) data.brain.draft = routesFromStatus(r[2]);
@@ -1149,7 +1511,8 @@
       var e = JSON.parse(m.data), t = new Date(e.at_ms || Date.now());
       data.events.unshift({ time: ("0" + t.getHours()).slice(-2) + ":" + ("0" + t.getMinutes()).slice(-2), text: eventText(e) });
       data.events = data.events.slice(0, 8);
-      if (state.dashboard) render();
+      if (e.source === "open27") pollLog();  // the service just logged it; show it without waiting for the cycle
+      else if (state.dashboard) render();
     };
     socket.onclose = function () { socket = null; if (state.dashboard) setTimeout(openEvents, 3000); };
   }
@@ -1176,14 +1539,22 @@
       var name = checkBtn.dataset.check;
       delete data.answers[name];
       data.results[name] = "running"; render();
-      backend.check(data.deviceId, name).then(function (r) { data.results[name] = r; render(); },
-        function (err) { data.results[name] = { state: "failed", error: { message: err.message } }; render(); });
+      backend.check(data.deviceId, name, checkParams(name)).then(function (r) {
+        r.at = Date.now(); data.results[name] = r; render();
+        // Self-verifying checks record their own answer; a character or outfit change alters the choices.
+        if (r.auto) refreshCapabilities();
+        if (name === "character" && r.state === "completed") ["character", "outfit", "animate", "morph", "expression"].forEach(function (n) { loadOptions(n); });
+      },
+        function (err) { data.results[name] = { state: "failed", error: { message: err.message }, at: Date.now() }; render(); });
       return;
     }
     var act = t.closest("[data-act]");
     if (!act) return;
     var a = act.dataset.act;
-    if (a === "b-goto") { enter(STEPS.map(function (x) { return x.key; }).indexOf("brain")); return; }
+    if (a === "b-goto") { enter(STEP_INDEX.brain); return; }
+    if (a === "diag-open") { openDiag(); return; }
+    if (a === "diag-close") { state.diag = false; data.error = ""; render(); window.scrollTo(0, 0); return; }
+    if (a === "auto-run") { runAutoChecks(); return; }
     if (a.indexOf("b-") === 0) { brainAction(a, act); return; }
     if (a === "back") enter(Math.max(0, state.step - 1));
     else if (a === "rescan") scan();
@@ -1192,10 +1563,10 @@
       var target = data.selected && data.selected.paired_device_id;
       if (!target) return;
       run("Unpairing", backend.unpair(target)).then(function () {
-        try { localStorage.removeItem("open27-setup-done"); } catch (err) {}
         data.selected.paired_device_id = null;
-        data.deviceId = null; data.device = null; data.capabilities = null; data.pairingId = null;
-        data.results = {}; data.answers = {}; state.done = -1;
+        data.deviceId = null; data.device = null; data.capabilities = null; data.pairingId = null; data.online = null;
+        data.results = {}; data.answers = {}; data.auto = { running: false, items: [] }; state.done = -1;
+        data.log = { entries: [], lastId: 0, problemsOnly: false, interval: data.log.interval, loaded: false };
         if (socket) { socket.onclose = null; socket.close(); socket = null; }
         render();
       }, function () {});
@@ -1211,11 +1582,16 @@
       (navigator.clipboard ? navigator.clipboard.writeText(TOKEN || "o27_sample_token") : Promise.reject()).then(function () {
         data.note = "Token copied."; render();
       }, function () { data.note = "Copy didn't work here; run `open27 token` in a terminal instead."; render(); });
-    } else if (a === "restart") { state.dashboard = false; enter(0); }
+    } else if (a === "restart") {
+      // Run setup again: the service forgets that setup finished, so the next start opens the wizard too.
+      if (data.deviceId) backend.setSetup(data.deviceId, false).catch(function () {});
+      state.dashboard = false; state.diag = false; enter(0);
+    }
     else if (a === "unpair") {
       run("Unpairing", backend.unpair(data.deviceId)).then(function () {
-        try { localStorage.removeItem("open27-setup-done"); } catch (err) {}
-        data.deviceId = null; data.device = null; data.capabilities = null; data.selected = null; data.pairingId = null;
+        data.deviceId = null; data.device = null; data.capabilities = null; data.selected = null; data.pairingId = null; data.online = null;
+        data.auto = { running: false, items: [] };
+        data.log = { entries: [], lastId: 0, problemsOnly: false, interval: data.log.interval, loaded: false };
         state.done = -1; if (socket) socket.close(); enter(0);
       }, function () {});
     } else if (a === "service-restart") {
@@ -1242,15 +1618,15 @@
       if (paired) { data.deviceId = paired; data.device = data.selected; data.capabilities = null; }
       enter(1);
     } else if (key === "pair") {
-      if (!$("#code")) { state.done = Math.max(state.done, 1); enter(2); return; } // already paired
+      if (!$("#code")) { state.done = Math.max(state.done, 1); enter(STEP_INDEX.brain); return; } // already paired
       var code = Array.prototype.map.call($("#code").children, function (i) { return i.value; }).join("");
       if (!/^\d{6}$/.test(code)) { data.error = "Type all six digits shown on CODIE."; render(); return; }
       run("Pairing", backend.confirm(data.pairingId, code)).then(function (device) {
         data.device = device; data.deviceId = device.device_id; data.pairingId = null;
         if (data.selected) data.selected.paired_device_id = device.device_id;
-        state.done = Math.max(state.done, 1); data.capabilities = null; enter(2);
+        state.done = Math.max(state.done, 1); data.capabilities = null; data.online = true; enter(STEP_INDEX.brain);
       }, function () {});
-    } else if (key === "test") finishSetup();
+    } else if (key === "check") finishSetup(true);
     else { state.done = Math.max(state.done, state.step); enter(state.step + 1); }
   }
 
@@ -1414,7 +1790,31 @@
       $("#update-banner").hidden = !h.update_ready || data.service.can_restart === false;
     }, function () {});
   }
-  function stopHealthWatch() { if (healthTimer) { clearInterval(healthTimer); healthTimer = null; } }
+  function stopHealthWatch() {
+    if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
+    if (onlineTimer) { clearInterval(onlineTimer); onlineTimer = null; }
+  }
+
+  // Ask the service every 15 s whether CODIE answers; the pill, dashboard and device buttons follow it.
+  var ONLINE_POLL_MS = 15000, onlineTimer = null;
+  function pollOnline() {
+    var id = data.deviceId;
+    if (!id) return;
+    backend.online(id).then(function (on) {
+      if (id !== data.deviceId) return;
+      var was = data.online;
+      data.online = !!on;
+      if (was === data.online) return;
+      if (data.online && state.dashboard) openEvents();
+      var typing = document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+      if (!typing) render();
+    }, function () {});  // the service itself not answering is the health check's job
+  }
+  function watchOnline() {
+    if (onlineTimer || !data.deviceId) return;
+    pollOnline();
+    onlineTimer = setInterval(pollOnline, ONLINE_POLL_MS);
+  }
 
   function restartService() {
     showServiceMenu(false);
@@ -1447,7 +1847,7 @@
   // Refresh where jobs run and their health every 30 s (the diagram's unapplied choices are kept).
   setInterval(function () {
     var onBrain = !state.dashboard && STEPS[state.step].key === "brain";
-    if (!LIVE || !data.deviceId || data.busy || !(state.dashboard || (onBrain && data.brain.loaded))) return;
+    if (!LIVE || !data.deviceId || data.busy || offline() || !(state.dashboard || (onBrain && data.brain.loaded))) return;
     backend.routing(data.deviceId).then(function (st) {
       var typing = document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
       data.brain.status = st;
@@ -1469,10 +1869,10 @@
       data.selected = { host: devices[0].host, port: devices[0].port, name: devices[0].name, firmware: devices[0].firmware,
                         logged_in: true, paired_device_id: devices[0].device_id };
       data.found = [data.selected]; data.scanned = true; state.done = 1;
-      var setupDone = false;
-      try { setupDone = localStorage.getItem("open27-setup-done") === "1"; } catch (e) {}
-      if (setupDone) { loadCapabilities().then(finishSetup, finishSetup); return; }
-      enter(2);
+      if (devices[0].online === false) data.online = false;
+      watchOnline();
+      if (devices[0].setup_finished) { finishSetup(false); return; }
+      enter(STEP_INDEX.brain);
     } else enter(0);
   }, function (err) { data.error = err.message; enter(0); });
 })();

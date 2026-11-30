@@ -168,7 +168,7 @@ async def _media_cancel(d: Device, p: dict[str, Any], cid: str):
 
 async def _screen_image(d: Device, p: dict[str, Any], cid: str):
     return _playback(await d.media.show_image(_b64(p, "image_base64"), p.get("content_type", "image/png"),
-                                              seconds=p.get("seconds"), correlation_id=cid))
+                                              seconds=p.get("seconds"), layout=p.get("layout"), correlation_id=cid))
 
 
 def _simple(call: Callable[[Device, dict[str, Any], str], Awaitable[Any]]) -> Handler:

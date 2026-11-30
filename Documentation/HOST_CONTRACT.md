@@ -119,9 +119,39 @@ Every command accepts an optional `correlation_id`. If the caller omits it, Open
 | Health of the jobs routed to services | `await service.watcher.check(device_id)` | `GET /v1/devices/{device_id}/health` (checks now); also `health` in routing status |
 | Automatic fallback to CODE27's cloud (off by default) | `Settings().auto_fallback = True` | `PUT /v1/settings` with `{"auto_fallback": true}` |
 | Saved configurations (routing per job plus the orchestrator, kept on this computer) | `ServiceStore().configurations()`, `save_configuration(name, routes, orchestrator)`, `delete_configuration(id)` | `GET`/`POST /v1/configurations`, `DELETE /v1/configurations/{id}` |
+| Does the device answer now | `await device.online()` | `GET /v1/devices/{device_id}/online` (also `online` per device in `GET /v1/devices`) |
+| Quick checks (see below) | `await run_check(device, name, params)` | `POST /v1/devices/{device_id}/checks/{name}`, optional body `{"params": {...}}`; the reply adds `confirms` (capabilities it tries out) and `auto` |
+| Choices for a check's parameters | `await check_options(device, name, params)` | `GET /v1/devices/{device_id}/checks/{name}/options` (`?context=` for animations in one context): `{"options": [{"value", "label"}], "default"}`, plus `applies: false` and `reason` when it can't run on the current character |
+| Setup finished (the setup page then opens on its dashboard) | `Settings().setup_finished(id)`, `set_setup_finished(id, finished)` | `setup_finished` per device in `GET /v1/devices`; `PUT /v1/devices/{device_id}/setup` with `{"finished": true or false}`; cleared on unpair |
+| Activity log (kept by the service across restarts, newest first, about the last 500 entries; never keys or media) | `service.activity.query(...)` | `GET /v1/log` with optional `device_id`, `level` (`info`, `warning`, `problem`: that level and above), `since` (entry id) and `limit`; also returns `interval_s` |
+| How often new log information is picked up (CODIE's error record; the health checks keep their own 30 s) | `Settings().log_interval_s = 30` | `PUT /v1/settings` with `{"log_interval_s": n}`, whole seconds, at least 1 |
+| Show an image or video | `await device.media.show_image(data, layout=...)` | `screen.image` command with optional `layout` (`x_percent`, `y_percent`, `width_percent`, `height_percent`, `fit`: contain, cover or stretch). CODIE refuses images and video without one; Open27 sends full screen, `contain`, when none is given |
+| CODIE's latest AI service error | `await device.provider.latest_error()` | `GET /v1/devices/{device_id}/provider/latest-error` (`{"error": null}` when none; CODIE keeps it after later successes, so check `occurred_at_ms`) |
 | Auth | n/a (in process) | Local token; localhost-only by default |
 
 The semantics are identical; the service is a thin layer over the library.
+
+**Checks.** Each puts back what it changed, except `character`. Parameters in brackets.
+
+| Check | Does | Confirms |
+|---|---|---|
+| `tone` | Short tone through the speaker | `voice.playback` |
+| `roundtrip` | Record 3 s, play it back | `voice.capture`, `voice.playback` |
+| `proactive` | Suspend CODIE's own conversation, check, restore exactly (self-verifying) | `system.proactive_control` |
+| `screen` | Screen off 2 s, then on | `screen.power` |
+| `dim` | Brightness down (or up) 2 s, then back | `screen.brightness` |
+| `image` | Open27 test card for 5 s | `screen.image` |
+| `character` [`slot`] | Switch character and wait for it to load; one-way | `character.switch` |
+| `outfit` [`cloth`] | Another outfit for 4 s, then the original | `character.outfit` |
+| `lights` | All three light switches off 3 s (`normalEnabled` overrides `enabled`), checked by read-back, then restored | `lights.switch` |
+| `light_pattern` [`project`] | Preview a saved project, or `open27` (an unsaved solid-green draft), for 5 s, then stop | `lights.projects` |
+| `animate` [`animation_id`, `context`] | Play the chosen animation, or the shortest distinctive one | `animation.find`, `animation.preview` |
+| `preference` | Tag one animation, check it reads back, restore its tags (self-verifying) | `animation.preferences` |
+| `morph` [`morph`: index] | Blend shape fully on 2 s, then reset | `morph.preview` |
+| `expression` [`channel`] | Hold an expression channel 3 s | `expression.test` |
+| `brightness`, `library` | Read-only: used by the setup page's automatic Check step | none |
+
+Self-verifying checks (`auto: true`) record their result as the answer for the capabilities they confirm. For the others, the host asks the user and posts to `confirmations`.
 
 **Apps should use the service.** An app such as a companion or assistant that drives CODIE should run Open27 as its background service and talk to it through a thin client (HTTP plus the event stream), not load the library into its own process. Some things must keep running when the app stops, crashes or restarts: relays to local models, the health checks, and handing control back to CODIE when the app's lease runs out. One service also means one owner of the device connection, shared by the setup page, the command line and the app. Use the library for scripts and tests.
 

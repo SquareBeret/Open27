@@ -44,7 +44,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .. import __version__
 from ..credentials import CredentialStore, DeviceCredentials, friendly_name
-from ..diagnostics import CHECK_CAPABILITIES, run_check
+from ..diagnostics import AUTO_CHECKS, CHECK_CAPABILITIES, CHECKS, check_options, run_check
 from ..launcher import build_fingerprint
 from ..provider import CAPABILITIES, ServiceStore, address_toward, catalog_choices
 from ..provider.harness import LOCAL_SERVER, with_api_path
@@ -54,6 +54,7 @@ from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
 from .api import DEFAULT_TOPICS, Device
 from .schemas import CONTRACT_VERSION
+from .activity import LEVELS, ActivityLog
 from .watch import RouteWatcher
 
 UI_DIR = Path(__file__).resolve().parent.parent / "setup_ui"
@@ -125,6 +126,8 @@ class Service:
         self.leases: dict[str, dict[str, Any]] = {}     # device id -> {"lease_s", "expires_at"} while an app leads
         self.handbacks: dict[str, dict[str, Any]] = {}  # device id -> last time control went back to CODIE by itself
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.activity = ActivityLog(Path(self.store.path).parent / "activity.jsonl")
+        self.online_state: dict[str, bool] = {}  # device id -> did it answer last time we asked
 
     def device(self, device_id: str) -> Device:
         if device_id not in self.devices:
@@ -139,7 +142,16 @@ class Service:
         if device:
             await device.close()
 
+    def note_online(self, device_id: str, online: bool) -> None:
+        """Remember whether the device answered; log when that changes, and the first time it doesn't answer."""
+        was = self.online_state.get(device_id)
+        self.online_state[device_id] = online
+        if was != online and (was is not None or not online):
+            self.publish({"source": "open27", "topic": "device.online" if online else "device.offline",
+                          "device_id": device_id, "data": {}, "at_ms": int(time.time() * 1000)})
+
     def publish(self, event: dict[str, Any]) -> None:
+        self.activity.record(event)
         for queue in list(self.listeners):
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(event)
@@ -273,7 +285,8 @@ def create_app(service: Service | None = None) -> Starlette:
                              "address": f"http://{svc.bind}:{svc.port}", "lan": svc.lan,
                              "token_hint": svc.settings.token[:7] + "…" + svc.settings.token[-4:],
                              "can_restart": svc.restart is not None, "can_stop": svc.stop is not None,
-                             "auto_fallback": svc.settings.auto_fallback, **_build_info()})
+                             "auto_fallback": svc.settings.auto_fallback, "log_interval_s": svc.settings.log_interval_s,
+                             **_build_info()})
 
     async def shutdown(request: Request) -> Response:
         if svc.stop is None:
@@ -298,14 +311,50 @@ def create_app(service: Service | None = None) -> Starlette:
             if not isinstance(body["auto_fallback"], bool):
                 raise errors.InvalidRequest("'auto_fallback' must be true or false")
             svc.settings.auto_fallback = body["auto_fallback"]
-        return JSONResponse({"mode": svc.settings.mode, "auto_fallback": svc.settings.auto_fallback})
+        if "log_interval_s" in body:
+            value = body["log_interval_s"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise errors.InvalidRequest("'log_interval_s' must be a whole number of seconds, at least 1")
+            svc.settings.log_interval_s = value
+        return JSONResponse({"mode": svc.settings.mode, "auto_fallback": svc.settings.auto_fallback,
+                             "log_interval_s": svc.settings.log_interval_s})
 
     # ----- devices and pairing -----
     async def list_devices(request: Request) -> Response:
         out = []
         for creds in svc.store.list():
-            out.append(_device_info(creds, await svc.device(creds.device_id).online()))
+            online = await svc.device(creds.device_id).online()
+            svc.note_online(creds.device_id, online)
+            info = _device_info(creds, online)
+            info["setup_finished"] = svc.settings.setup_finished(creds.device_id)
+            out.append(info)
         return JSONResponse({"devices": out})
+
+    async def device_online(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        online = await device.online()
+        svc.note_online(device.device_id, online)
+        return JSONResponse({"device_id": device.device_id, "online": online})
+
+    async def activity_log(request: Request) -> Response:
+        q = request.query_params
+        level = q.get("level") or None
+        if level is not None and level not in LEVELS:
+            raise errors.InvalidRequest(f"'level' must be one of {', '.join(LEVELS)}")
+        try:
+            since, limit = int(q.get("since") or 0), max(1, min(500, int(q.get("limit") or 100)))
+        except ValueError:
+            raise errors.InvalidRequest("'since' and 'limit' must be whole numbers")
+        entries = svc.activity.query(device_id=q.get("device_id") or None, level=level, since=since, limit=limit)
+        return JSONResponse({"entries": entries, "interval_s": svc.settings.log_interval_s})
+
+    async def put_setup(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        if not isinstance(body.get("finished"), bool):
+            raise errors.InvalidRequest("'finished' must be true or false")
+        svc.settings.set_setup_finished(device.device_id, body["finished"])
+        return JSONResponse({"device_id": device.device_id, "setup_finished": body["finished"]})
 
     async def discover_devices(request: Request) -> Response:
         paired = {(c.host, c.port): c.device_id for c in svc.store.list()}
@@ -375,7 +424,12 @@ def create_app(service: Service | None = None) -> Starlette:
         device_id = request.path_params["device_id"]
         await svc.forget(device_id)
         svc.settings.forget_device(device_id)
-        return JSONResponse({"removed": pairing.unpair(svc.store, device_id)})
+        removed = pairing.unpair(svc.store, device_id)
+        if removed:
+            svc.online_state.pop(device_id, None)
+            svc.publish({"source": "open27", "topic": "device.unpaired", "device_id": device_id, "data": {},
+                         "at_ms": int(time.time() * 1000)})
+        return JSONResponse({"removed": removed})
 
     # ----- per device -----
     async def capabilities(request: Request) -> Response:
@@ -411,12 +465,35 @@ def create_app(service: Service | None = None) -> Starlette:
 
     async def check(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
-        result = await run_check(device, request.path_params["name"])
+        name = request.path_params["name"]
+        body = await _json(request) if await request.body() else {}
+        params = body.get("params") or {}
+        if not isinstance(params, dict):
+            raise errors.InvalidRequest("'params' must be an object")
+        result = await run_check(device, name, params)
+        if name in CHECKS:
+            svc.settings.record_run(device.device_id, name, result.state)
+        confirms = CHECK_CAPABILITIES.get(name, [])
+        if name in AUTO_CHECKS and result.state in ("completed", "failed") and confirms:
+            # These checks verify themselves, so their result is the answer.
+            for cap in confirms:
+                svc.settings.confirm(device.device_id, cap, result.state == "completed", device.credentials.version)
         svc.publish({"source": "open27", "topic": "command.result", "device_id": device.device_id,
                      "correlation_id": result.correlation_id,
-                     "data": {"command": "check." + request.path_params["name"], "state": result.state, "error": result.error},
+                     "data": {"command": "check." + name, "state": result.state, "error": result.error},
                      "at_ms": int(time.time() * 1000)})
-        return JSONResponse({**result.to_dict(), "confirms": CHECK_CAPABILITIES.get(request.path_params["name"], [])})
+        return JSONResponse({**result.to_dict(), "confirms": confirms, "auto": name in AUTO_CHECKS})
+
+    async def check_runs(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        return JSONResponse({"runs": svc.settings.runs(device.device_id)})
+
+    async def check_choices(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        name = request.path_params["name"]
+        if name not in CHECKS:
+            raise errors.InvalidRequest(f"Unknown check {name!r}")
+        return JSONResponse(await check_options(device, name, dict(request.query_params)))
 
     # ----- your own AI model -----
     def _publish_provider(device: Device, action: str, status: dict[str, Any]) -> None:
@@ -425,6 +502,9 @@ def create_app(service: Service | None = None) -> Starlette:
 
     async def provider_status(request: Request) -> Response:
         return JSONResponse(await svc.device(request.path_params["device_id"]).provider.status())
+
+    async def provider_latest_error(request: Request) -> Response:
+        return JSONResponse({"error": await svc.device(request.path_params["device_id"]).provider.latest_error() or None})
 
     async def provider_catalog(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
@@ -634,8 +714,10 @@ def create_app(service: Service | None = None) -> Starlette:
                     queue.put_nowait({"source": event.source, "topic": event.topic, "device_id": event.device_id,
                                       "data": event.data, "correlation_id": event.correlation_id, "at_ms": event.at_ms})
             except errors.Open27Error as exc:
-                queue.put_nowait({"source": "open27", "topic": "connection.failed", "device_id": device_id,
-                                  "data": exc.to_dict(), "at_ms": int(time.time() * 1000)})
+                failed = {"source": "open27", "topic": "connection.failed", "device_id": device_id,
+                          "data": exc.to_dict(), "at_ms": int(time.time() * 1000)}
+                svc.activity.record(failed)
+                queue.put_nowait(failed)
             finally:
                 await stream.close()
 
@@ -668,6 +750,10 @@ def create_app(service: Service | None = None) -> Starlette:
         if client_host in LOOPBACK:  # the token is only embedded for pages loaded on this computer
             meta = f'<meta name="open27-token" content="{svc.settings.token}">'
             html = html.replace("</head>", f"  {meta}\n</head>", 1)
+        # The page itself is never cached; stamping the build on its script and styles makes browsers fetch new ones
+        # after an update instead of running a cached copy against the new service.
+        for asset in ("theme.css", "app.js"):
+            html = html.replace(f'"{asset}"', f'"{asset}?v={svc.build}"')
         return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                            "X-Frame-Options": "DENY"})
 
@@ -698,9 +784,15 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/pairing/{pairing_id}/confirm", guarded(confirm_pairing), methods=["POST"]),
         Route("/v1/pairing/{pairing_id}", guarded(cancel_pairing), methods=["DELETE"]),
         Route("/v1/devices/{device_id}", guarded(unpair), methods=["DELETE"]),
+        Route("/v1/devices/{device_id}/online", guarded(device_online)),
+        Route("/v1/log", guarded(activity_log)),
+        Route("/v1/devices/{device_id}/setup", guarded(put_setup), methods=["PUT"]),
+        Route("/v1/devices/{device_id}/provider/latest-error", guarded(provider_latest_error)),
         Route("/v1/devices/{device_id}/capabilities", guarded(capabilities)),
         Route("/v1/devices/{device_id}/commands", guarded(command), methods=["POST"]),
+        Route("/v1/devices/{device_id}/checks", guarded(check_runs)),
         Route("/v1/devices/{device_id}/checks/{name}", guarded(check), methods=["POST"]),
+        Route("/v1/devices/{device_id}/checks/{name}/options", guarded(check_choices)),
         Route("/v1/devices/{device_id}/confirmations", guarded(confirm), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider", guarded(provider_status)),
         Route("/v1/devices/{device_id}/provider/catalog", guarded(provider_catalog)),
@@ -749,9 +841,23 @@ def create_app(service: Service | None = None) -> Starlette:
                 except Exception as exc:  # keep the loop alive whatever happens in one round
                     log.info("background job failed: %s", exc)
                 await asyncio.sleep(seconds)
+        async def log_cycle() -> None:
+            # New activity log information (CODIE's error record) on the user's cycle; reads never overlap.
+            await asyncio.sleep(3)
+            while True:
+                try:
+                    await svc.watcher.check_errors_all()
+                except Exception as exc:
+                    log.info("log check failed: %s", exc)
+                await asyncio.sleep(svc.settings.log_interval_s)
+
         tasks = [asyncio.create_task(every(RELAY_REFRESH_S, svc.refresh_relays, 2)),
                  asyncio.create_task(every(HEALTH_CHECK_S, svc.watcher.check_all, 10)),
-                 asyncio.create_task(every(LEASE_CHECK_S, svc.check_leases, LEASE_CHECK_S))] if svc.maintain_relays else []
+                 asyncio.create_task(every(LEASE_CHECK_S, svc.check_leases, LEASE_CHECK_S)),
+                 asyncio.create_task(log_cycle())] if svc.maintain_relays else []
+        if svc.maintain_relays:
+            svc.publish({"source": "open27", "topic": "service.started", "device_id": None, "data": {},
+                         "at_ms": int(time.time() * 1000)})
         yield
         for task in tasks:
             task.cancel()

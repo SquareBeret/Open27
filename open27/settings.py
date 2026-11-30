@@ -67,10 +67,38 @@ class Settings:
     def confirmations(self, device_id: str) -> dict[str, dict[str, Any]]:
         return self._load().get("confirmations", {}).get(device_id, {})
 
+    def record_run(self, device_id: str, check: str, state: str) -> None:
+        """Remember when a test last ran on a device and how it ended (shown as "Last tested")."""
+        import time
+
+        data = self._load()
+        data.setdefault("runs", {}).setdefault(device_id, {})[check] = {"at": int(time.time()), "state": state}
+        self._save(data)
+
+    def runs(self, device_id: str) -> dict[str, dict[str, Any]]:
+        return self._load().get("runs", {}).get(device_id, {})
+
     def forget_device(self, device_id: str) -> None:
         data = self._load()
-        if data.get("confirmations", {}).pop(device_id, None) is not None:
+        removed = data.get("confirmations", {}).pop(device_id, None) is not None
+        removed = data.get("runs", {}).pop(device_id, None) is not None or removed
+        if device_id in data.get("setup_finished", []):
+            data["setup_finished"].remove(device_id)
+            removed = True
+        if removed:
             self._save(data)
+
+    def setup_finished(self, device_id: str) -> bool:
+        """Whether the setup page's wizard was finished for this device (then the page opens on the dashboard)."""
+        return device_id in self._load().get("setup_finished", [])
+
+    def set_setup_finished(self, device_id: str, finished: bool) -> None:
+        data = self._load()
+        done = [d for d in data.get("setup_finished", []) if d != device_id]
+        if finished:
+            done.append(device_id)
+        data["setup_finished"] = done
+        self._save(data)
 
     @property
     def mode(self) -> str:
@@ -82,6 +110,17 @@ class Settings:
             raise ValueError(f"mode must be one of {MODES}")
         data = self._load()
         data["mode"] = value
+        self._save(data)
+
+    @property
+    def log_interval_s(self) -> int:
+        """How often (whole seconds, at least 1) the service looks for new activity log information."""
+        return max(1, int(self._load().get("log_interval_s", 30)))
+
+    @log_interval_s.setter
+    def log_interval_s(self, value: int) -> None:
+        data = self._load()
+        data["log_interval_s"] = max(1, int(value))
         self._save(data)
 
     @property
