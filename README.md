@@ -4,7 +4,7 @@
 
 **Open27 gives CODE27 owners control over who runs the conversation.**
 
-Square Beret is releasing Open27, an open-source companion app for CODE27 owners and a toolkit for developers building with the device.
+Square Beret is releasing Open27, an open-source developern app for CODE27 owners and a toolkit for developers building with the device.
 
 Open27 gives you two choices you can make independently: which system orchestrates the interaction, and which services handle listening, thinking, speaking, and vision. You can keep CODIE in charge and choose the services it uses. You can also let your own app lead the conversation while keeping selected functions on CODIE's native routes.
 
