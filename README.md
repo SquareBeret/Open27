@@ -29,7 +29,7 @@ Afterwards, the dashboard shows where each of CODIE's jobs runs. **Testing & dia
 
 All of these need Python 3.10 or later too.
 
-- **From the downloaded package:** on the [release page](https://github.com/SquareBeret/open27/releases/latest), download `open27-0.1.0-py3-none-any.whl` (the ready-built package), then in that folder run `pip install open27-0.1.0-py3-none-any.whl` (or `pipx install` with the file name). Handy for installing offline or checking the file first: `SHA256SUMS.txt` lists its checksum.
+- **From the downloaded package:** on the [releases page](https://github.com/SquareBeret/open27/releases), download `open27-0.1.0-py3-none-any.whl` (the ready-built package), then in that folder run `pip install open27-0.1.0-py3-none-any.whl` (or `pipx install` with the file name). Handy for installing offline or checking the file first: `SHA256SUMS.txt` lists its checksum.
 - **From the source code:** download **Source code (zip)** from the release page, or clone the repository, then in the project folder run `pip install .`. Use this to read or change the code.
 
 The **Source code** archives on a release are the project files, not the ready-built package; pip builds them when it installs.

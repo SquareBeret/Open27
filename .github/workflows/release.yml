@@ -60,6 +60,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --draft --prerelease \
+            --draft \
             --title "Open27 $GITHUB_REF_NAME" \
             --notes-file "Documentation/releases/$GITHUB_REF_NAME.md"
