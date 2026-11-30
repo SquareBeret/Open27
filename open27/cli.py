@@ -15,7 +15,10 @@
     open27 provider status|set|restore   use your own AI model (and undo it)
     open27 unpair DEVICE_ID         forget a device's credentials
     open27 serve [--open] [--lan]   start the local service and setup page
+    open27 restart [--port N]       restart the running service (picks up an update)
+    open27 stop [--port N]          stop the running service
     open27 shortcut                 create a desktop shortcut (double-click to start)
+    open27 autostart on|off|status  start the background service when you log in
     open27 token [--rotate]         show (or replace) the host token
 
 Exit code 0 on success, 1 on failure, 2 on bad usage.
@@ -257,10 +260,48 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     url = f"http://127.0.0.1:{args.port}/"
     shown = url if not args.lan else f"http://<this computer's address>:{args.port}/"
-    ok(f"Open27 is running. Setup page: {shown}  (Ctrl+C or the dashboard's Stop button to stop)")
+    ok(f"Open27 is running. Setup page: {shown}  (Ctrl+C, the page's service menu or `open27 stop` to stop)")
     if args.lan:
         warn("LAN mode: other computers can reach the service; they need the host token (open27 token).")
     serve(port=args.port, lan=args.lan, on_ready=(lambda: webbrowser.open(url)) if args.open else None)
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    from .launcher import health, stop_service
+
+    if health(args.port) is None:
+        ok("Open27 isn't running.")
+        return 0
+    if not stop_service(args.port):
+        return fail("Open27 didn't stop. Check that this is the same user account that started it.")
+    ok("Open27 stopped.")
+    return 0
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    from .launcher import health, restart_service
+
+    was_running = health(args.port) is not None
+    if not restart_service(args.port, lan=args.lan):
+        return fail("Open27 didn't come back. Start it with the shortcut or: open27 serve --open")
+    info = health(args.port) or {}
+    ok(f"Open27 {'restarted' if was_running else 'started'} (build {info.get('build', '?')}). "
+       f"Setup page: http://127.0.0.1:{args.port}/")
+    return 0
+
+
+def cmd_autostart(args: argparse.Namespace) -> int:
+    from .shortcut import autostart_enabled, set_autostart
+
+    if args.action == "status":
+        ok("Open27 starts when you log in." if autostart_enabled() else "Open27 doesn't start by itself.")
+        return 0
+    try:
+        path = set_autostart(args.action == "on")
+    except Exception as exc:
+        return fail(f"Couldn't change it: {exc}")
+    ok(f"Open27 will start when you log in ({path})." if args.action == "on" else "Open27 won't start by itself any more.")
     return 0
 
 
@@ -310,7 +351,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=2727)
     p.add_argument("--lan", action="store_true", help="allow other computers (token required)")
     p.add_argument("--open", action="store_true", help="open the setup page in your browser")
+    p = sub.add_parser("restart", help="restart the running service (same options)")
+    p.add_argument("--port", type=int, default=2727)
+    p.add_argument("--lan", action="store_true", help="if it isn't running: start it reachable from other computers")
+    p = sub.add_parser("stop", help="stop the running service")
+    p.add_argument("--port", type=int, default=2727)
     sub.add_parser("shortcut", help="create a desktop shortcut that starts Open27")
+    p = sub.add_parser("autostart", help="start the background service when you log in")
+    p.add_argument("action", choices=["on", "off", "status"])
     p = sub.add_parser("token", help="show the host token")
     p.add_argument("--rotate", action="store_true", help="replace it with a new one")
     return parser
@@ -318,7 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 _ASYNC = {"discover": cmd_discover, "pair": cmd_pair, "devices": cmd_devices, "status": cmd_status, "test": cmd_test,
           "provider": cmd_provider}
-_SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve, "shortcut": cmd_shortcut}
+_SYNC = {"mode": cmd_mode, "unpair": cmd_unpair, "token": cmd_token, "serve": cmd_serve, "shortcut": cmd_shortcut,
+         "stop": cmd_stop, "restart": cmd_restart, "autostart": cmd_autostart}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -155,6 +155,13 @@ class ProviderServiceTests(ServiceCase):
         cat = self.http.get(base + "/catalog", headers=self.auth).json()
         self.assertEqual(cat["providers"][0]["id"], "custom_openai_compatible", "local servers first")
         self.assertEqual(cat["providers"][0]["key"], "optional")
+        self.assertTrue(cat["providers"][0]["local_server"])
+        # Qwen also has an editable address on the real device and sorts earlier by name, but it isn't a local server
+        qwen = next(p for p in cat["providers"] if p["id"] == "qwen")
+        self.assertTrue(qwen["editable_base_url"])
+        self.assertFalse(qwen["local_server"])
+        self.assertEqual(qwen["key"], "required")
+        self.assertEqual([p["id"] for p in cat["providers"] if p["local_server"]], ["custom_openai_compatible"])
         self.assertIn("this_computer", cat)
 
         bad = self.http.post(base + "/profile", json={"provider_id": "custom_openai_compatible",
@@ -187,6 +194,189 @@ class ProviderServiceTests(ServiceCase):
         device_id = self.pair("codie-a.test")
         r = self.http.post(f"/v1/devices/{device_id}/provider/apply", json={"model": "x"}, headers=self.auth)
         self.assertEqual(r.status_code, 400)
+
+
+
+class RoutingServiceTests(ServiceCase):
+    """CR7: saved services, per-job routing and who's in charge through the service."""
+
+    def test_services_crud_never_echoes_the_key(self):
+        r = self.http.post("/v1/services", json={"provider_id": "openai", "name": "GPT", "api_key": "sk-hidden"}, headers=self.auth)
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertNotIn("sk-hidden", r.text)
+        sid = r.json()["id"]
+        self.assertTrue(r.json()["has_key"])
+        listed = self.http.get("/v1/services", headers=self.auth)
+        self.assertNotIn("sk-hidden", listed.text)
+        self.assertEqual([s["name"] for s in listed.json()["services"]], ["GPT"])
+        r = self.http.put(f"/v1/services/{sid}", json={"name": "GPT-4", "api_key": "sk-new"}, headers=self.auth)
+        self.assertEqual(r.json()["name"], "GPT-4")
+        self.assertNotIn("sk-new", r.text)
+        self.assertEqual(self.http.put(f"/v1/services/{sid}", json={"provider_id": "xai"}, headers=self.auth).status_code, 400)
+        self.assertEqual(self.http.post("/v1/services", json={"name": "x"}, headers=self.auth).status_code, 400)
+        self.assertEqual(self.http.delete(f"/v1/services/{sid}", headers=self.auth).json(), {"deleted": True})
+        self.assertEqual(self.http.delete(f"/v1/services/{sid}", headers=self.auth).status_code, 404)
+        # stored next to the pairing credentials, not in the user's real config folder
+        self.assertTrue((Path(self.rig.tmp.name) / "services.json").exists())
+
+    def test_test_apply_mixed_routes_and_restore(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        local = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "Ollama",
+                                                     "base_url": "http://192.168.1.20:11434/v1"}, headers=self.auth).json()
+        gpt = self.http.post("/v1/services", json={"provider_id": "openai", "name": "GPT", "api_key": "sk-hidden"},
+                             headers=self.auth).json()
+        t = self.http.post(f"/v1/devices/{device_id}/services/{local['id']}/test", headers=self.auth).json()
+        self.assertTrue(t["test"]["ok"])
+        self.assertEqual(t["test"]["models"], ["sim-model", "sim-small"])
+
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {
+            "llm": {"target": "service", "service_id": local["id"], "model": "sim-model"},
+            "vlm": {"target": "service", "service_id": gpt["id"], "model": "gpt-vision"}}}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("sk-hidden", r.text)
+        body = r.json()
+        self.assertEqual(body["privacy"]["level"], "partial")
+        self.assertEqual({x["capability"]: x["service_name"] for x in body["routes"]}["vlm"], "GPT")
+        self.assertEqual(len(fake.ai_profiles), 2)
+        status = self.http.get(f"/v1/devices/{device_id}/routing", headers=self.auth).json()
+        self.assertEqual(status["privacy"]["jobs"]["llm"], "local")
+        self.assertIn(status["in_charge"], ("codie", "app"))
+
+        bad = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {"tts": {"target": "nowhere"}}}, headers=self.auth)
+        self.assertEqual(bad.status_code, 400)
+
+        restored = self.http.post(f"/v1/devices/{device_id}/provider/restore", headers=self.auth).json()
+        self.assertTrue(restored["restored"])
+        self.assertEqual(fake.ai_profiles, {})
+        self.assertEqual(restored["privacy"]["level"], "code27")
+        self.assertEqual(self.rig.service().services.profiles_for(device_id), {})
+
+    def test_who_is_in_charge_switches_proactive_and_mode(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        r = self.http.put(f"/v1/devices/{device_id}/in-charge", json={"who": "app"}, headers=self.auth).json()
+        self.assertEqual(r, {"in_charge": "app", "mode": "body", "proactive_suspended": True, "lease": None})
+        self.assertFalse(fake.proactive["enabled"])
+        r = self.http.put(f"/v1/devices/{device_id}/in-charge", json={"who": "codie"}, headers=self.auth).json()
+        self.assertEqual(r, {"in_charge": "codie", "mode": "provider", "proactive_suspended": False, "lease": None})
+        self.assertTrue(fake.proactive["enabled"])
+        self.assertEqual(self.http.put(f"/v1/devices/{device_id}/in-charge", json={"who": "me"}, headers=self.auth).status_code, 400)
+
+
+class RelayServiceTests(ServiceCase):
+    """CR9: a relayed service (server on this computer only) through the service."""
+
+    def setUp(self):
+        super().setUp()
+        from open27.host import server
+        self.server_mod = server
+        self.saved_toward = server.address_toward
+        server.address_toward = lambda host: "127.0.0.1"  # "this computer's address on CODIE's network" in the test
+
+    def tearDown(self):
+        self.server_mod.address_toward = self.saved_toward
+        super().tearDown()
+
+    def test_relayed_service_test_apply_restore_and_delete(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        fake.unreachable_hosts = ["unreachable"]  # the simulator otherwise treats 127.0.0.1 as CODIE itself
+        svc = self.app.state.service
+        r = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "Ollama",
+                                                 "base_url": "http://127.0.0.1:11434/v1", "relay": True}, headers=self.auth)
+        self.assertEqual(r.status_code, 201, r.text)
+        sid = r.json()["id"]
+        self.assertTrue(r.json()["relay"])
+        t = self.http.post(f"/v1/devices/{device_id}/services/{sid}/test", headers=self.auth).json()
+        self.assertTrue(t["test"]["ok"], t)
+        port = svc.relays.get(sid).listen_port
+        self.assertEqual(t["service"]["relay_address"], f"127.0.0.1:{port}")
+        profile = next(iter(fake.ai_profiles.values()))
+        self.assertEqual(profile["base_url"], f"http://127.0.0.1:{port}/v1")  # CODIE gets the relay, not the local address
+
+        body = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {
+            "llm": {"target": "service", "service_id": sid, "model": "sim-model"}}}, headers=self.auth).json()
+        self.assertTrue(body["needs_open27"])
+        self.assertIn(sid, body["relays"])
+        self.assertTrue(next(x for x in body["routes"] if x["capability"] == "llm")["relay"])
+        self.assertEqual(body["privacy"]["jobs"]["llm"], "local")
+
+        # the background refresh starts a relay that's missing (as after a restart)
+        self.http.portal.call(svc.relays.close, sid)
+        self.http.portal.call(svc.refresh_relays)
+        self.assertIsNotNone(svc.relays.get(sid))
+
+        restored = self.http.post(f"/v1/devices/{device_id}/provider/restore", headers=self.auth).json()
+        self.assertTrue(restored["restored"])
+        self.assertIsNone(svc.relays.get(sid))  # nothing uses it any more
+        self.assertIsNone(svc.services.get(sid).get("relay_address"))
+
+        self.http.post(f"/v1/devices/{device_id}/services/{sid}/test", headers=self.auth)
+        self.assertIsNotNone(svc.relays.get(sid))
+        self.http.delete(f"/v1/services/{sid}", headers=self.auth)
+        self.assertIsNone(svc.relays.get(sid))
+
+    def test_ollama_without_v1_or_key_still_works(self):
+        """As saved from the page in the first CR9 run: address without /v1, no key (CODIE demands one)."""
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        fake.unreachable_hosts = ["unreachable"]
+        r = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "Ollama",
+                                                 "base_url": "http://127.0.0.1:11434", "relay": True}, headers=self.auth).json()
+        self.assertEqual(r["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertFalse(r["has_key"])
+        t = self.http.post(f"/v1/devices/{device_id}/services/{r['id']}/test", headers=self.auth).json()
+        self.assertTrue(t["test"]["ok"], t)
+        profile = next(iter(fake.ai_profiles.values()))
+        self.assertTrue(profile["base_url"].endswith("/v1"))
+        self.assertTrue(profile["has_credential"])  # the placeholder key
+
+    def test_relay_needs_an_address(self):
+        r = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "x", "relay": True},
+                           headers=self.auth)
+        self.assertEqual(r.status_code, 400)
+
+    def test_reachability_endpoint(self):
+        r = self.http.post("/v1/reachability", json={"base_url": "http://127.0.0.1:9/v1"}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["local"], r.json()["suggest_relay"]), (False, False))
+        self.assertEqual(self.http.post("/v1/reachability", json={}, headers=self.auth).status_code, 400)
+
+    def test_autostart_endpoints(self):
+        from open27 import shortcut
+        saved = shortcut.autostart_path
+        target = Path(self.rig.tmp.name) / "startup" / ("Open27.lnk" if os.name == "nt" else "open27.desktop")
+        shortcut.autostart_path = lambda: target
+        try:
+            self.assertEqual(self.http.get("/v1/autostart", headers=self.auth).json(), {"enabled": False})
+            self.assertEqual(self.http.put("/v1/autostart", json={"enabled": True}, headers=self.auth).json(), {"enabled": True})
+            self.assertTrue(target.exists())
+            self.assertEqual(self.http.get("/v1/autostart", headers=self.auth).json(), {"enabled": True})
+            self.http.put("/v1/autostart", json={"enabled": False}, headers=self.auth)
+            self.assertFalse(target.exists())
+            self.assertEqual(self.http.put("/v1/autostart", json={"enabled": "yes"}, headers=self.auth).status_code, 400)
+        finally:
+            shortcut.autostart_path = saved
+
+
+class ConfigurationServiceTests(ServiceCase):
+    def test_configurations_endpoints(self):
+        sid = self.http.post("/v1/services", json={"provider_id": "openai", "name": "GPT", "api_key": "sk-hidden"},
+                             headers=self.auth).json()["id"]
+        body = {"name": "Grok evenings", "orchestrator": "codie",
+                "routes": {"llm": {"target": "service", "service_id": sid, "model": "gpt-4.1-mini"}, "tts": {"target": "cloud"}}}
+        r = self.http.post("/v1/configurations", json=body, headers=self.auth)
+        self.assertEqual(r.status_code, 201, r.text)
+        cid = r.json()["id"]
+        listed = self.http.get("/v1/configurations", headers=self.auth)
+        self.assertNotIn("sk-hidden", listed.text)
+        self.assertEqual(listed.json()["configurations"][0]["routes"]["llm"]["model"], "gpt-4.1-mini")
+        self.assertEqual(self.http.post("/v1/configurations", json={"name": "x"}, headers=self.auth).status_code, 400)
+        self.http.delete(f"/v1/services/{sid}", headers=self.auth)
+        self.assertIn("llm", self.http.get("/v1/configurations", headers=self.auth).json()["configurations"][0]["problems"])
+        self.assertEqual(self.http.delete(f"/v1/configurations/{cid}", headers=self.auth).json(), {"deleted": True})
+        self.assertEqual(self.http.delete(f"/v1/configurations/{cid}", headers=self.auth).status_code, 404)
 
 
 class DevicesTests(ServiceCase):
@@ -293,8 +483,167 @@ class LauncherTests(ServiceCase):
 
     def test_launcher_sees_no_service_on_a_free_port(self):
         from open27 import launcher
-        self.assertIsNone(launcher._health(9))
+        self.assertIsNone(launcher.health(9))
         self.assertFalse(launcher._port_busy(9))
+
+
+class RestartTests(ServiceCase):
+    def test_health_reports_build_and_update_ready(self):
+        h = self.http.get("/v1/health").json()
+        self.assertTrue(h["build"])
+        self.assertEqual(h["build"], h["build_on_disk"])
+        self.assertFalse(h["update_ready"])
+        self.assertEqual(h["pid"], os.getpid())
+        self.app.state.service.build = "older000000"  # as if the code on disk changed after start
+        self.assertTrue(self.http.get("/v1/health").json()["update_ready"])
+        info = self.http.get("/v1/service", headers=self.auth).json()
+        self.assertTrue(info["update_ready"])
+        self.assertFalse(info["can_restart"])
+
+    def test_restart_endpoint_needs_serve_and_the_token(self):
+        import time
+        svc = self.app.state.service
+        self.assertEqual(self.http.post("/v1/restart", headers=self.auth).status_code, 404)  # not under serve()
+        calls = []
+        svc.restart = lambda: calls.append(True)
+        self.assertEqual(self.http.post("/v1/restart").status_code, 401)
+        r = self.http.post("/v1/restart", headers=self.auth).json()
+        self.assertTrue(r["restarting"])
+        self.assertEqual(r["pid"], os.getpid())
+        time.sleep(0.5)
+        self.assertEqual(calls, [True])
+
+    def test_fingerprint_changes_with_the_code_on_disk(self):
+        from open27.launcher import build_fingerprint
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("x = 1\n")
+            (root / "notes.txt").write_text("ignored")
+            first = build_fingerprint(root)
+            self.assertEqual(first, build_fingerprint(root))
+            (root / "notes.txt").write_text("still ignored, longer")
+            self.assertEqual(first, build_fingerprint(root))
+            (root / "a.py").write_text("x = 22\n")
+            self.assertNotEqual(first, build_fingerprint(root))
+
+    def test_serve_relaunches_after_restart_with_the_same_options(self):
+        import socket
+        import threading
+        import time
+        import urllib.request
+        from open27 import launcher
+        from open27.host.server import serve
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        svc = self.rig.service()
+        svc.lan, svc.port = True, port
+        spawned = []
+        original = launcher.spawn_service
+        launcher.spawn_service = lambda p, lan=False: spawned.append((p, lan))
+        try:
+            thread = threading.Thread(target=serve, kwargs={"port": port, "service": svc, "relaunch": True}, daemon=True)
+            thread.start()
+            for _ in range(100):
+                if launcher.health(port):
+                    break
+                time.sleep(0.05)
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/restart", method="POST", data=b"",
+                                         headers={"Authorization": f"Bearer {self.rig.settings.token}"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertTrue(json.loads(r.read())["restarting"])
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        finally:
+            launcher.spawn_service = original
+        self.assertEqual(spawned, [(port, True)])
+        self.assertIsNone(launcher.health(port))
+
+    def test_a_custom_service_does_not_offer_restart_by_default(self):
+        self.assertIsNone(self.app.state.service.restart)
+
+
+class RestartHelperTests(unittest.TestCase):
+    """restart_service/stop_service and the launcher's stale-service check, with the network faked."""
+
+    def setUp(self):
+        from open27 import launcher
+        self.l = launcher
+        self.saved = {n: getattr(launcher, n) for n in ("health", "service_request", "spawn_service", "_port_busy", "_wait", "_token")}
+        self.calls = []
+        launcher._token = lambda: "o27_test"
+        launcher._wait = lambda cond, timeout, step=0.25: cond()
+        launcher.spawn_service = lambda port, lan=False: self.calls.append(("spawn", port, lan))
+
+    def tearDown(self):
+        for n, f in self.saved.items():
+            setattr(self.l, n, f)
+
+    def test_restart_waits_for_a_new_process(self):
+        seq = iter([{"ok": True, "pid": 1}, {"ok": True, "pid": 2}])
+        self.l.health = lambda port, timeout=1.5: next(seq)
+
+        def request(port, method, path, timeout=5.0):
+            self.calls.append((method, path))
+            return 200, {"pid": 1}
+        self.l.service_request = request
+        self.assertTrue(self.l.restart_service(2727))
+        self.assertEqual(self.calls, [("POST", "/v1/restart")])
+
+    def test_older_service_is_stopped_then_started(self):
+        state = {"up": True}
+        self.l.health = lambda port, timeout=1.5: {"ok": True, "pid": 1} if state["up"] else None
+        self.l._port_busy = lambda port: state["up"]
+
+        def request(port, method, path, timeout=5.0):
+            self.calls.append((method, path))
+            if path == "/v1/restart":
+                return 405, {}
+            state["up"] = False
+            return 200, {"stopping": True}
+        self.l.service_request = request
+
+        def spawn(port, lan=False):
+            self.calls.append(("spawn", port, lan))
+            state["up"] = True
+        self.l.spawn_service = spawn
+        self.assertTrue(self.l.restart_service(2727))
+        self.assertEqual(self.calls, [("POST", "/v1/restart"), ("POST", "/v1/shutdown"), ("spawn", 2727, False)])
+
+    def test_restart_starts_it_when_nothing_is_running(self):
+        state = {"up": False}
+        self.l.health = lambda port, timeout=1.5: {"ok": True, "pid": 9} if state["up"] else None
+        self.l._port_busy = lambda port: False
+
+        def spawn(port, lan=False):
+            self.calls.append(("spawn", port, lan))
+            state["up"] = True
+        self.l.spawn_service = spawn
+        self.assertTrue(self.l.restart_service(2727, lan=True))
+        self.assertEqual(self.calls, [("spawn", 2727, True)])
+
+    def test_launcher_restarts_only_a_stale_service(self):
+        import webbrowser
+        opened, restarted = [], []
+        saved_open, saved_restart = webbrowser.open, self.l.restart_service
+        webbrowser.open = lambda url: opened.append(url)
+        self.l.restart_service = lambda port, **kw: restarted.append(port) or True
+        try:
+            build = self.l.build_fingerprint()
+            self.l.health = lambda port, timeout=1.5: {"ok": True, "build": build, "pid": 1}
+            self.assertEqual(self.l.main(["--port", "2799"]), 0)
+            self.assertEqual(restarted, [])
+            self.l.health = lambda port, timeout=1.5: {"ok": True, "pid": 1}  # from before builds were reported
+            self.assertEqual(self.l.main(["--port", "2799"]), 0)
+            self.assertEqual(restarted, [2799])
+            self.assertEqual(opened, ["http://127.0.0.1:2799/"] * 2)
+        finally:
+            webbrowser.open, self.l.restart_service = saved_open, saved_restart
+
+    def test_service_command_is_windowless_and_keeps_options(self):
+        cmd = self.l.service_command(2799, lan=True)
+        self.assertEqual(cmd[1:], ["-m", "open27.launcher", "--port", "2799", "--no-browser", "--lan"])
+        self.assertNotIn("--lan", self.l.service_command(2799))
 
 
 class CliTests(unittest.TestCase):
@@ -309,6 +658,18 @@ class CliTests(unittest.TestCase):
         else:
             os.environ["OPEN27_CONFIG_DIR"] = self.old
         self.tmp.cleanup()
+
+    def test_stop_and_restart_commands(self):
+        from open27 import launcher
+        self.assertEqual(cli.main(["stop", "--port", "9"]), 0)  # nothing running: says so, succeeds
+        saved = launcher.restart_service
+        try:
+            launcher.restart_service = lambda port, **kw: False
+            self.assertEqual(cli.main(["restart", "--port", "9"]), 1)
+            launcher.restart_service = lambda port, **kw: True
+            self.assertEqual(cli.main(["restart", "--port", "9"]), 0)
+        finally:
+            launcher.restart_service = saved
 
     def test_exit_codes(self):
         self.assertEqual(cli.main(["mode"]), 0)

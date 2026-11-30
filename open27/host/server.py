@@ -24,6 +24,9 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
+import os
+import socket
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -42,15 +45,24 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from .. import __version__
 from ..credentials import CredentialStore, DeviceCredentials, friendly_name
 from ..diagnostics import CHECK_CAPABILITIES, run_check
-from ..provider import CAPABILITIES, address_toward, catalog_choices
+from ..launcher import build_fingerprint
+from ..provider import CAPABILITIES, ServiceStore, address_toward, catalog_choices
+from ..provider.harness import LOCAL_SERVER, with_api_path
+from ..provider.relay import RelayManager, check_reachable, split_target
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
 from .api import DEFAULT_TOPICS, Device
 from .schemas import CONTRACT_VERSION
+from .watch import RouteWatcher
 
 UI_DIR = Path(__file__).resolve().parent.parent / "setup_ui"
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+RELAY_REFRESH_S = 60.0
+HEALTH_CHECK_S = 30.0
+LEASE_CHECK_S = 5.0
+LEASE_LIMITS = (10, 3600)
+log = logging.getLogger("open27.service")
 _STATUS = {"invalid": 400, "unauthorized": 401, "signature": 401, "clock_skew": 401, "unsupported": 404,
            "conflict": 409, "model_changed": 409, "busy": 503, "not_ready": 503, "offline": 502, "timeout": 504}
 
@@ -82,6 +94,7 @@ class Service:
         *,
         store: CredentialStore | None = None,
         settings: Settings | None = None,
+        services: ServiceStore | None = None,
         device_factory: Callable[[DeviceCredentials], Device] | None = None,
         client_factory: Callable[[str, int], DeviceClient] | None = None,
         discover: Callable[[], Awaitable[list[discovery.DiscoveredDevice]]] | None = None,
@@ -93,6 +106,8 @@ class Service:
         self.allowed_hosts = set(allowed_hosts or LOOPBACK)
         self.store = store or CredentialStore()
         self.settings = settings or Settings()
+        # Saved services live next to the pairing credentials (same folder, same protection).
+        self.services = services or ServiceStore(Path(self.store.path).parent / "services.json")
         self.device_factory = device_factory or (lambda creds: Device(creds))
         self.client_factory = client_factory or (lambda host, port: DeviceClient(host, port))
         self.discover = discover or (lambda: discovery.discover(timeout=3.0))
@@ -100,6 +115,15 @@ class Service:
         self.devices: dict[str, Device] = {}
         self.pairings: dict[str, _Pairing] = {}
         self.stop: Callable[[], None] | None = None  # set by serve(); lets the setup page stop the service
+        self.restart: Callable[[], None] | None = None  # set by serve(); stop, then start a fresh copy
+        self.restart_requested = False
+        self.build = build_fingerprint()  # the code this process is running; compared with the code on disk
+        self.relays = RelayManager()
+        self.relay_users: dict[str, set[str]] = {}  # device id -> relayed service ids its routes use
+        self.maintain_relays = False  # serve() turns on the background work: relays, health checks, leases
+        self.watcher = RouteWatcher(self)
+        self.leases: dict[str, dict[str, Any]] = {}     # device id -> {"lease_s", "expires_at"} while an app leads
+        self.handbacks: dict[str, dict[str, Any]] = {}  # device id -> last time control went back to CODIE by itself
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def device(self, device_id: str) -> Device:
@@ -120,11 +144,99 @@ class Service:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(event)
 
+    # ----- relays -----
+    async def ensure_relay(self, device: Device, service_id: str) -> dict[str, Any] | None:
+        """Start (or move) the relay for a relayed service so ``device`` can reach it. None if not relayed."""
+        service = self.services.get(service_id)
+        if not service.get("relay"):
+            return None
+        here = address_toward(device.credentials.host)
+        if not here:
+            raise errors.DeviceOffline("Couldn't find this computer's address on CODIE's network, so the relay can't start")
+        host, port, _ = split_target(service["base_url"], {here})
+        relay = await self.relays.ensure(service_id, listen_host=here, target_host=host, target_port=port,
+                                         allow={_resolve(device.credentials.host), here, "127.0.0.1"},
+                                         port=service.get("relay_port"))
+        self.services.set_relay(service_id, f"{relay.listen_host}:{relay.listen_port}", relay.listen_port)
+        return relay.info()
+
+    async def prune_relays(self, device_id: str, status: dict[str, Any]) -> None:
+        """Remember which relayed services this device uses and close relays no device uses."""
+        self.relay_users[device_id] = {r["service_id"] for r in status.get("routes", [])
+                                       if r.get("target") == "provider" and r.get("relay") and r.get("service_id")}
+        used = set().union(*self.relay_users.values()) if self.relay_users else set()
+        for key in self.relays.keys() - used:
+            await self.relays.close(key)
+            self.services.set_relay(key, None)
+
+    async def refresh_relays(self) -> None:
+        """For each paired device: start relays its routes need and, if this computer's address changed,
+        move them and update CODIE's profile. Devices that are offline are skipped."""
+        for creds in self.store.list():
+            try:
+                device = self.device(creds.device_id)
+                status = await device.provider.status(self.services)
+                for sid in {r["service_id"] for r in status["routes"] if r.get("relay") and r.get("service_id")}:
+                    before = self.services.get(sid).get("relay_address")
+                    await self.ensure_relay(device, sid)
+                    if self.services.get(sid).get("relay_address") != before or not any(
+                            r.get("service_id") == sid and r.get("base_url") == self.services.device_base_url(sid)
+                            for r in status["routes"]):
+                        await device.provider.sync_service(sid, self.services)
+                await self.prune_relays(creds.device_id, await device.provider.status(self.services))
+            except Exception as exc:  # offline device, no network: try again next round
+                log.info("relay refresh for %s skipped: %s", creds.device_id, exc)
+
+    # ----- who's in charge, with an optional lease -----
+    async def hand_over(self, device: Device, who: str, *, reason: str = "user", lease_s: int | None = None) -> dict[str, Any]:
+        if who == "app":
+            await device.proactive.suspend()  # CODIE's own greetings and reactions off; its listening has no switch
+        else:
+            await device.proactive.restore()
+        self.settings.mode = "body" if who == "app" else "provider"
+        if who == "app" and lease_s:
+            self.leases[device.device_id] = {"lease_s": lease_s, "expires_at": time.time() + lease_s}
+        else:
+            self.leases.pop(device.device_id, None)
+        if reason != "user":
+            self.handbacks[device.device_id] = {"reason": reason, "at_ms": int(time.time() * 1000)}
+        elif who == "app":
+            self.handbacks.pop(device.device_id, None)
+        self.publish({"source": "open27", "topic": "in_charge.changed", "device_id": device.device_id,
+                      "data": {"in_charge": who, "reason": reason}, "at_ms": int(time.time() * 1000)})
+        return {"in_charge": who, "mode": self.settings.mode, "proactive_suspended": device.proactive.suspended(),
+                "lease": self.lease_info(device.device_id)}
+
+    def lease_info(self, device_id: str) -> dict[str, Any] | None:
+        lease = self.leases.get(device_id)
+        if not lease:
+            return None
+        return {"lease_s": lease["lease_s"], "expires_in_s": max(0.0, round(lease["expires_at"] - time.time(), 1))}
+
+    async def check_leases(self) -> None:
+        """An app that leads and stops checking in hands control back to CODIE."""
+        for device_id, lease in list(self.leases.items()):
+            if time.time() < lease["expires_at"]:
+                continue
+            try:
+                await self.hand_over(self.device(device_id), "codie", reason="app_timeout")
+                log.warning("the app leading %s stopped checking in; CODIE leads again", device_id)
+            except Exception as exc:  # device offline: try again next round
+                log.info("hand back for %s postponed: %s", device_id, exc)
+
     async def close(self) -> None:
+        await self.relays.close_all()
         for device_id in list(self.devices):
             await self.forget(device_id)
         for p in self.pairings.values():
             await p.client.aclose()
+
+
+def _resolve(host: str) -> str:
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        return host
 
 
 async def _json(request: Request) -> dict[str, Any]:
@@ -149,19 +261,31 @@ def create_app(service: Service | None = None) -> Starlette:
         return run
 
     # ----- service and settings -----
+    def _build_info() -> dict[str, Any]:
+        on_disk = build_fingerprint()
+        return {"build": svc.build, "build_on_disk": on_disk, "update_ready": on_disk != svc.build, "pid": os.getpid()}
+
     async def health(request: Request) -> Response:
-        return JSONResponse({"ok": True, "version": __version__, "contract": CONTRACT_VERSION})
+        return JSONResponse({"ok": True, "version": __version__, "contract": CONTRACT_VERSION, **_build_info()})
 
     async def service_info(request: Request) -> Response:
         return JSONResponse({"version": __version__, "contract": CONTRACT_VERSION, "mode": svc.settings.mode,
                              "address": f"http://{svc.bind}:{svc.port}", "lan": svc.lan,
-                             "token_hint": svc.settings.token[:7] + "…" + svc.settings.token[-4:]})
+                             "token_hint": svc.settings.token[:7] + "…" + svc.settings.token[-4:],
+                             "can_restart": svc.restart is not None, "can_stop": svc.stop is not None,
+                             "auto_fallback": svc.settings.auto_fallback, **_build_info()})
 
     async def shutdown(request: Request) -> Response:
         if svc.stop is None:
             raise errors.Unsupported("This service can't be stopped from here")
         asyncio.get_running_loop().call_later(0.3, svc.stop)  # reply first, then stop
         return JSONResponse({"stopping": True})
+
+    async def restart(request: Request) -> Response:
+        if svc.restart is None:
+            raise errors.Unsupported("This service can't be restarted from here")
+        asyncio.get_running_loop().call_later(0.3, svc.restart)
+        return JSONResponse({"restarting": True, "pid": os.getpid()})
 
     async def put_settings(request: Request) -> Response:
         body = await _json(request)
@@ -170,7 +294,11 @@ def create_app(service: Service | None = None) -> Starlette:
                 svc.settings.mode = body["mode"]
             except ValueError as exc:
                 raise errors.InvalidRequest(str(exc))
-        return JSONResponse({"mode": svc.settings.mode})
+        if "auto_fallback" in body:
+            if not isinstance(body["auto_fallback"], bool):
+                raise errors.InvalidRequest("'auto_fallback' must be true or false")
+            svc.settings.auto_fallback = body["auto_fallback"]
+        return JSONResponse({"mode": svc.settings.mode, "auto_fallback": svc.settings.auto_fallback})
 
     # ----- devices and pairing -----
     async def list_devices(request: Request) -> Response:
@@ -333,9 +461,158 @@ def create_app(service: Service | None = None) -> Starlette:
     async def provider_restore(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
         restored = await device.provider.restore()
-        status = await device.provider.status()
+        await device.provider.remove_unused(svc.services)  # forget Open27 profiles the restore removed
+        status = await device.provider.status(svc.services)
+        await svc.prune_relays(device.device_id, status)
         _publish_provider(device, "restored", status)
         return JSONResponse({"restored": restored, **status})
+
+    # ----- saved services and per-job routing -----
+    def _service_fields(body: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key in ("name", "base_url", "api_key"):
+            if key in body and body[key] is not None:
+                if not isinstance(body[key], str):
+                    raise errors.InvalidRequest(f"'{key}' must be a string")
+                out[key] = body[key]
+        if "is_app" in body:
+            out["is_app"] = bool(body["is_app"])
+        if "relay" in body:
+            out["relay"] = bool(body["relay"])
+        return out
+
+    async def list_services(request: Request) -> Response:
+        return JSONResponse({"services": svc.services.list()})
+
+    async def create_service(request: Request) -> Response:
+        body = await _json(request)
+        fields = _service_fields(body)
+        provider_id = body.get("provider_id")
+        if not isinstance(provider_id, str) or not provider_id:
+            raise errors.InvalidRequest("'provider_id' is required")
+        if provider_id == LOCAL_SERVER and not fields.get("is_app") and fields.get("base_url"):
+            fields["base_url"] = with_api_path(fields["base_url"])
+        return JSONResponse(svc.services.create(provider_id, fields.pop("name", ""), **fields), status_code=201)
+
+    async def update_service(request: Request) -> Response:
+        body = await _json(request)
+        if "provider_id" in body:
+            raise errors.InvalidRequest("A service's provider type can't change; create a new service instead")
+        sid = request.path_params["service_id"]
+        fields = _service_fields(body)
+        current = svc.services.get(sid)
+        if current["provider_id"] == LOCAL_SERVER and not fields.get("is_app", current.get("is_app")) and fields.get("base_url"):
+            fields["base_url"] = with_api_path(fields["base_url"])
+        if "base_url" in fields or fields.get("relay") is False:  # the relay starts again (or not) at the next test/apply
+            await svc.relays.close(sid)
+            svc.services.set_relay(sid, None)
+        return JSONResponse(svc.services.update(sid, **fields))
+
+    async def delete_service(request: Request) -> Response:
+        sid = request.path_params["service_id"]
+        await svc.relays.close(sid)
+        if not svc.services.delete(sid):
+            raise errors.Unsupported(f"No saved service {sid}")
+        return JSONResponse({"deleted": True})
+
+    async def test_service(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        await svc.ensure_relay(device, request.path_params["service_id"])
+        test = await device.provider.test_service(request.path_params["service_id"], svc.services)
+        return JSONResponse({"service": svc.services.get(request.path_params["service_id"]), "test": test.to_dict()})
+
+    async def reachability(request: Request) -> Response:
+        """Can a server be reached from this computer: at its local address, and at this computer's network address?"""
+        body = await _json(request)
+        base_url = body.get("base_url")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise errors.InvalidRequest("'base_url' is required")
+        here = None
+        if body.get("device_id"):
+            here = address_toward(svc.device(str(body["device_id"])).credentials.host)
+        return JSONResponse(await check_reachable(base_url.strip(), here))
+
+    async def get_autostart(request: Request) -> Response:
+        from ..shortcut import autostart_enabled
+        return JSONResponse({"enabled": autostart_enabled()})
+
+    async def put_autostart(request: Request) -> Response:
+        from ..shortcut import set_autostart
+        enabled = (await _json(request)).get("enabled")
+        if not isinstance(enabled, bool):
+            raise errors.InvalidRequest("'enabled' must be true or false")
+        try:
+            set_autostart(enabled)
+        except Exception as exc:  # platform tools can fail in many ways
+            raise errors.Unsupported(f"Couldn't change starting with this computer: {exc}")
+        return JSONResponse({"enabled": enabled})
+
+    async def list_configurations(request: Request) -> Response:
+        return JSONResponse({"configurations": svc.services.configurations()})
+
+    async def save_configuration(request: Request) -> Response:
+        body = await _json(request)
+        return JSONResponse(svc.services.save_configuration(str(body.get("name") or ""), body.get("routes") or {},
+                                                            str(body.get("orchestrator") or "")), status_code=201)
+
+    async def delete_configuration(request: Request) -> Response:
+        if not svc.services.delete_configuration(request.path_params["config_id"]):
+            raise errors.Unsupported(f"No saved configuration {request.path_params['config_id']}")
+        return JSONResponse({"deleted": True})
+
+    def _in_charge() -> str:
+        return "app" if svc.settings.mode == "body" else "codie"
+
+    def _routing(device: Device, status: dict[str, Any]) -> dict[str, Any]:
+        relayed = [r for r in status.get("routes", []) if r.get("relay")]
+        relays = {sid: r.info() for sid, r in svc.relays.relays.items()}
+        return {**status, "in_charge": _in_charge(), "proactive_suspended": device.proactive.suspended(),
+                "relays": relays, "needs_open27": bool(relayed), "health": svc.watcher.snapshot(device.device_id),
+                "auto_fallback": svc.settings.auto_fallback, "fallbacks": svc.watcher.fallbacks.get(device.device_id, []),
+                "lease": svc.lease_info(device.device_id), "handback": svc.handbacks.get(device.device_id)}
+
+    async def routing_status(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        return JSONResponse(_routing(device, await device.provider.status(svc.services)))
+
+    async def routing_apply(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        routes = body.get("routes")
+        if not isinstance(routes, dict):
+            raise errors.InvalidRequest("'routes' must be an object of job -> route")
+        for route in routes.values():
+            if isinstance(route, dict) and route.get("target") == "service" and route.get("service_id"):
+                await svc.ensure_relay(device, str(route["service_id"]))
+        status = await device.provider.apply_routes(routes, svc.services, backend=body.get("backend"))
+        await svc.prune_relays(device.device_id, status)
+        _publish_provider(device, "applied", status)
+        return JSONResponse(_routing(device, status))
+
+    async def set_in_charge(request: Request) -> Response:
+        device = svc.device(request.path_params["device_id"])
+        body = await _json(request)
+        who, lease_s = body.get("who"), body.get("lease_s")
+        if who not in ("codie", "app"):
+            raise errors.InvalidRequest("'who' must be 'codie' or 'app'")
+        if lease_s is not None and (not isinstance(lease_s, int) or isinstance(lease_s, bool)
+                                    or not LEASE_LIMITS[0] <= lease_s <= LEASE_LIMITS[1]):
+            raise errors.InvalidRequest(f"'lease_s' must be whole seconds from {LEASE_LIMITS[0]} to {LEASE_LIMITS[1]}")
+        return JSONResponse(await svc.hand_over(device, who, lease_s=lease_s))
+
+    async def heartbeat(request: Request) -> Response:
+        device_id = request.path_params["device_id"]
+        lease = svc.leases.get(device_id)
+        if lease is None:
+            raise errors.Conflict("No app lease is active for this device; take charge with a lease first")
+        lease["expires_at"] = time.time() + lease["lease_s"]
+        return JSONResponse({"in_charge": "app", "lease": svc.lease_info(device_id)})
+
+    async def device_health(request: Request) -> Response:
+        device_id = request.path_params["device_id"]
+        svc.device(device_id)
+        return JSONResponse({"health": await svc.watcher.check(device_id), "auto_fallback": svc.settings.auto_fallback,
+                             "fallbacks": svc.watcher.fallbacks.get(device_id, [])})
 
     # ----- events -----
     async def events(ws: WebSocket) -> None:
@@ -413,6 +690,7 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/service", guarded(service_info)),
         Route("/v1/settings", guarded(put_settings), methods=["PUT"]),
         Route("/v1/shutdown", guarded(shutdown), methods=["POST"]),
+        Route("/v1/restart", guarded(restart), methods=["POST"]),
         Route("/v1/devices", guarded(list_devices)),
         Route("/v1/discover", guarded(discover_devices), methods=["POST"]),
         Route("/v1/probe", guarded(probe_device), methods=["POST"]),
@@ -429,6 +707,22 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}/provider/profile", guarded(provider_profile), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider/apply", guarded(provider_apply), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider/restore", guarded(provider_restore), methods=["POST"]),
+        Route("/v1/services", guarded(list_services)),
+        Route("/v1/services", guarded(create_service), methods=["POST"]),
+        Route("/v1/services/{service_id}", guarded(update_service), methods=["PUT"]),
+        Route("/v1/services/{service_id}", guarded(delete_service), methods=["DELETE"]),
+        Route("/v1/devices/{device_id}/services/{service_id}/test", guarded(test_service), methods=["POST"]),
+        Route("/v1/devices/{device_id}/routing", guarded(routing_status)),
+        Route("/v1/devices/{device_id}/routing", guarded(routing_apply), methods=["POST"]),
+        Route("/v1/devices/{device_id}/in-charge", guarded(set_in_charge), methods=["PUT"]),
+        Route("/v1/devices/{device_id}/in-charge/heartbeat", guarded(heartbeat), methods=["POST"]),
+        Route("/v1/devices/{device_id}/health", guarded(device_health)),
+        Route("/v1/reachability", guarded(reachability), methods=["POST"]),
+        Route("/v1/configurations", guarded(list_configurations)),
+        Route("/v1/configurations", guarded(save_configuration), methods=["POST"]),
+        Route("/v1/configurations/{config_id}", guarded(delete_configuration), methods=["DELETE"]),
+        Route("/v1/autostart", guarded(get_autostart)),
+        Route("/v1/autostart", guarded(put_autostart), methods=["PUT"]),
         WebSocketRoute("/v1/events", events),
         Mount("/", StaticFiles(directory=UI_DIR), name="ui"),
     ]
@@ -447,7 +741,22 @@ def create_app(service: Service | None = None) -> Starlette:
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):  # type: ignore[no-untyped-def]
+        async def every(seconds: float, job: Callable[[], Awaitable[None]], first: float) -> None:
+            await asyncio.sleep(first)
+            while True:
+                try:
+                    await job()
+                except Exception as exc:  # keep the loop alive whatever happens in one round
+                    log.info("background job failed: %s", exc)
+                await asyncio.sleep(seconds)
+        tasks = [asyncio.create_task(every(RELAY_REFRESH_S, svc.refresh_relays, 2)),
+                 asyncio.create_task(every(HEALTH_CHECK_S, svc.watcher.check_all, 10)),
+                 asyncio.create_task(every(LEASE_CHECK_S, svc.check_leases, LEASE_CHECK_S))] if svc.maintain_relays else []
         yield
+        for task in tasks:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         await svc.close()
 
     app = Starlette(routes=routes, middleware=[Middleware(BaseHTTPMiddleware, dispatch=protect)], lifespan=lifespan)
@@ -456,17 +765,30 @@ def create_app(service: Service | None = None) -> Starlette:
 
 
 def serve(*, host: str = "127.0.0.1", port: int = 2727, lan: bool = False, service: Service | None = None,
-          on_ready: Callable[[], None] | None = None) -> None:
-    """Run the service until interrupted or stopped from the setup page. ``on_ready`` runs once it's listening."""
+          on_ready: Callable[[], None] | None = None, relaunch: bool | None = None) -> None:
+    """Run the service until interrupted or stopped from the setup page. ``on_ready`` runs once it's listening.
+
+    Restart (``POST /v1/restart``) stops this process and, once the port is free, starts a fresh detached copy
+    with the same port and LAN setting. It's on by default for the real service; pass ``relaunch=False``
+    (the default when a custom ``service`` is given, as in tests and the simulator) to turn it off.
+    """
     import threading
 
     import uvicorn
 
+    from ..launcher import spawn_service
+
     if lan and host == "127.0.0.1":
         host = "0.0.0.0"
     svc = service or Service(lan=lan, bind=host, port=port)
+    svc.maintain_relays = True
     server = uvicorn.Server(uvicorn.Config(create_app(svc), host=host, port=port, log_level="warning"))
     svc.stop = lambda: setattr(server, "should_exit", True)
+    if relaunch if relaunch is not None else service is None:
+        def request_restart() -> None:
+            svc.restart_requested = True
+            server.should_exit = True
+        svc.restart = request_restart
     if on_ready is not None:
         def wait_then_call() -> None:
             while not server.started and not server.should_exit:
@@ -475,3 +797,5 @@ def serve(*, host: str = "127.0.0.1", port: int = 2727, lan: bool = False, servi
                 on_ready()
         threading.Thread(target=wait_then_call, daemon=True).start()
     server.run()
+    if svc.restart_requested:  # the port is released once run() returns
+        spawn_service(port, lan=svc.lan)

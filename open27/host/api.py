@@ -213,3 +213,57 @@ COMMANDS: dict[str, Handler] = {
     "proactive.suspend": _simple(lambda d, p, c: d.proactive.suspend(correlation_id=c)),
     "proactive.restore": _simple(lambda d, p, c: d.proactive.restore(correlation_id=c)),
 }
+
+
+class HostLease:
+    """For an app that talks to the Open27 service: lead a device with a lease and keep it alive.
+
+    ``async with HostLease("http://127.0.0.1:2727", token, device_id, lease_s=30): ...`` hands control to
+    the app, checks in every third of the lease, and hands control back to CODIE on exit. If the app
+    crashes or hangs, the check-ins stop and the service hands control back by itself once the lease
+    runs out, so CODIE isn't left with its own behaviour switched off and nothing driving it.
+    """
+
+    def __init__(self, base_url: str, token: str, device_id: str, *, lease_s: int = 30,
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.device_id, self.lease_s = device_id, lease_s
+        self._http = httpx.AsyncClient(base_url=base_url, headers={"Authorization": f"Bearer {token}"},
+                                       transport=transport, timeout=10)
+        self._task: Any = None
+        self.failures = 0
+
+    async def __aenter__(self) -> "HostLease":
+        r = await self._http.put(f"/v1/devices/{self.device_id}/in-charge", json={"who": "app", "lease_s": self.lease_s})
+        r.raise_for_status()
+        import asyncio
+
+        self._task = asyncio.create_task(self._keep_alive())
+        return self
+
+    async def heartbeat(self) -> dict[str, Any]:
+        r = await self._http.post(f"/v1/devices/{self.device_id}/in-charge/heartbeat")
+        r.raise_for_status()
+        return r.json()
+
+    async def _keep_alive(self) -> None:
+        import asyncio
+
+        while True:
+            await asyncio.sleep(max(1.0, self.lease_s / 3))
+            try:
+                await self.heartbeat()
+                self.failures = 0
+            except httpx.HTTPError:
+                self.failures += 1  # the service may be restarting; the lease covers a missed beat or two
+
+    async def __aexit__(self, *exc: Any) -> None:
+        import asyncio
+        import contextlib
+
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        with contextlib.suppress(httpx.HTTPError):
+            await self._http.put(f"/v1/devices/{self.device_id}/in-charge", json={"who": "codie"})
+        await self._http.aclose()

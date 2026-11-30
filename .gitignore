@@ -39,3 +39,11 @@ recordings/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local MCP config (machine-specific paths)
+.mcp.json
+
+# Local agent/tool integration files (written by Pathfinder)
+.codex/
+AGENTS.md
+CLAUDE.md

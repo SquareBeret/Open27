@@ -83,3 +83,15 @@ class Settings:
         data = self._load()
         data["mode"] = value
         self._save(data)
+
+    @property
+    def auto_fallback(self) -> bool:
+        """Move a job back to CODE27's cloud by itself when its service stops answering. Off by default:
+        a silent move would send conversations upstream that the user chose to keep elsewhere."""
+        return bool(self._load().get("auto_fallback", False))
+
+    @auto_fallback.setter
+    def auto_fallback(self, value: bool) -> None:
+        data = self._load()
+        data["auto_fallback"] = bool(value)
+        self._save(data)

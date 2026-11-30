@@ -7,5 +7,7 @@
 """Your own AI model: point the device's capabilities at a provider you choose."""
 
 from .harness import CAPABILITIES, ProviderSetup, TestResult, address_toward, catalog_choices
+from .services import ServiceStore, is_local_address
 
-__all__ = ["CAPABILITIES", "ProviderSetup", "TestResult", "address_toward", "catalog_choices"]
+__all__ = ["CAPABILITIES", "ProviderSetup", "ServiceStore", "TestResult", "address_toward", "catalog_choices",
+           "is_local_address"]

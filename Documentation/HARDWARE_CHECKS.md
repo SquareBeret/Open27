@@ -63,3 +63,25 @@ So "your own AI model" with default settings means: the language model is yours;
 Firmware build tested: `261125204` (mDNS `version` TXT record), Local Network API 1.6.0 per the spec.
 
 Windows note: mDNS discovery needs Python allowed through the firewall on **private** networks; direct connections by IP don't.
+
+## Stage 4: per-job services from the setup page (CR7)
+
+Tested from the "Who does the thinking?" step on 2026-11-29, against the same device.
+
+| Check | Result | Notes |
+|---|---|---|
+| Cloud service connection test (xAI, API key) | **pass** | The service test ran on CODIE and reported "reached, 12 models" |
+| Language job routed to xAI (`grok-4.20` non-reasoning), backend left on `cloud` | **invalid, redo** | CODIE answered, but traffic wasn't measured. The later Ollama run showed that under the `cloud` backend spoken conversation doesn't use the provider route, so these answers most likely came from CODE27's cloud |
+| Put everything back | **pass** | CODIE returned to its usual replies; no separate Apply needed |
+| Local Ollama service on this Windows PC | blocked, not a defect | Ollama listened on `127.0.0.1:11434` only, so CODIE couldn't reach it ("not reachable"). Setting `OLLAMA_HOST=0.0.0.0` was rejected because `Start_Odysseus_Stack.bat` in Althea runs `ollama list`/`ollama pull`, which read that variable. Suggested alternative, not yet done: a `netsh interface portproxy` relay from the LAN address on port 11435 to `127.0.0.1:11434` |
+| Local Ollama through Open27's relay (CR9) | **pass** | Ollama left on `127.0.0.1:11434`; relay on `192.168.76.156:11435`; CODIE's connection test came through the relay (connection from CODIE's address seen) and listed `qwen3:14b`, `llama3.2:3b` |
+| OpenAI-compatible profile without a key | **observed** | CODIE refuses it: test fails with `provider credential is missing`, before connecting. Open27 now sends a placeholder key for local servers without one (Ollama ignores it) |
+| Local server address without `/v1` | **observed** | CODIE asks for `<address>/models`; Ollama answers only under `/v1`. Open27 now adds `/v1` to a local server's address that has no path |
+| Mixed two-service setup (different service per job) | not yet run | Needs a second service CODIE can reach |
+| `asr`/`tts`/`vlm` routed to a provider under backend `cloud` | not yet run | |
+| Spoken conversation with Language on a provider, backend `cloud` | **observed: provider not used** | Relay byte counts: only `/v1/models` checks (173 B in, 294 B out per turn); no chat request; Ollama loaded no model. Spoken conversation runs through CODE27's cloud under this backend. (The CR6 "llm-only routing works under `cloud`" result came from typed test turns.) Open27 now switches to `local_harness` while any job uses a provider, and privacy counts provider jobs as CODE27 under `cloud` |
+| Spoken conversation with Language on a provider, backend `local_harness` | **pass** | `llama3.2:3b` through the relay: about 119 KB to the model, 63 KB back, 6 connections; model loaded on the GPU; CODIE spoke the reply (ASR and voice still CODE27) |
+| Background context maintenance with a small model | **observed** | CODIE also asks the language model for a JSON dialogue-state update. `llama3.2:3b` failed it: `AI_PROVIDER_CONTEXT_MAINTENANCE_FAILED … dialogue_state must be a JSON object`; CODIE shows "background update failed, memories and diary may not be up to date" and a fragment of an earlier reply leaked into the next answer. Prefer a stronger model for Language |
+| Routed service disappears mid-conversation (CR10) | **observed: no fallback** | Open27 stopped (relay gone), Language on the relay. After a long pause CODIE showed a written error and gave no answer; `provider-errors/latest`: `source: runtime`, `NETWORK_ERROR … dial tcp 192.168.76.156:11435: i/o timeout`. No silent move to CODE27's cloud. The on-screen text is the background-update message, not "can't reach the model". When the relay came back, CODIE's next turn went to the local model (about 78 KB) |
+
+Setup page fixes found during this run: the provider type "Alibaba Cloud (Qwen)" had been labelled as a local server (now only the generic OpenAI-compatible type is), and the address box's example text showed the computer's real address, so it looked filled in (now a generic hint).

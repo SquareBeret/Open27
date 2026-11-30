@@ -531,6 +531,10 @@ class FakeDevice:
         self.unreachable_hosts = ["localhost", "127.0.0.1", "unreachable"]
         fmts = lambda llm: {"llm": llm, "vlm": llm}  # noqa: E731
         self.ai_catalog = [
+            # Like the real device: Qwen has an editable address (region) and sorts before "Custom".
+            {"id": "qwen", "display_name": "Alibaba Cloud (Qwen)", "capabilities": ["asr", "vlm", "llm", "tts"],
+             "capability_formats": fmts(["openai_chat_completions"]), "default_api_formats": {"llm": "openai_chat_completions"},
+             "default_base_url": "https://dashscope-intl.aliyuncs.com", "editable_base_url": True, "status": "supported"},
             {"id": "custom_openai_compatible", "display_name": "Custom OpenAI-compatible", "capabilities": ["asr", "vlm", "llm", "tts"],
              "capability_formats": {**fmts(["openai_responses", "openai_chat_completions"]), "asr": ["openai_audio_transcriptions"], "tts": ["openai_audio_speech"]},
              "default_api_formats": {"llm": "openai_responses", "vlm": "openai_responses", "asr": "openai_audio_transcriptions", "tts": "openai_audio_speech"},
@@ -539,6 +543,10 @@ class FakeDevice:
              "capability_formats": fmts(["openai_responses", "openai_chat_completions"]),
              "default_api_formats": {"llm": "openai_responses", "vlm": "openai_responses"},
              "default_base_url": "https://api.x.ai/v1", "editable_base_url": False, "status": "supported"},
+            {"id": "openai", "display_name": "OpenAI", "capabilities": ["asr", "vlm", "llm", "tts"],
+             "capability_formats": {**fmts(["openai_responses", "openai_chat_completions"]), "asr": ["openai_audio_transcriptions"], "tts": ["openai_audio_speech"]},
+             "default_api_formats": {"llm": "openai_responses", "vlm": "openai_responses", "asr": "openai_audio_transcriptions", "tts": "openai_audio_speech"},
+             "default_base_url": "https://api.openai.com/v1", "editable_base_url": False, "status": "supported"},
             {"id": "anthropic", "display_name": "Anthropic (Claude)", "capabilities": ["vlm", "llm"],
              "capability_formats": fmts(["anthropic_messages"]), "default_api_formats": {"llm": "anthropic_messages", "vlm": "anthropic_messages"},
              "default_base_url": "https://api.anthropic.com/v1", "editable_base_url": False, "status": "supported"},
@@ -645,6 +653,8 @@ class FakeDevice:
         if not profile:
             return 404, _error("NOT_FOUND", "profile not found")
         url = profile.get("base_url") or ""
+        if not profile.get("has_credential"):  # the real device refuses a profile without a key, even for Ollama
+            return 400, _error("PROVIDER_CREDENTIAL_MISSING", "provider credential is missing")
         if any(h in url for h in self.unreachable_hosts):
             self.ai_last_error = {"source": "test", "provider_id": profile["provider_id"], "profile_id": profile["id"],
                                   "base_url": url, "code": "NETWORK_ERROR", "retryable": True,

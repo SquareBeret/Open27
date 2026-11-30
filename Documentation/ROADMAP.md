@@ -9,6 +9,11 @@ Open27 is delivered in four stages. Each one is a complete, testable piece of wo
 | **3. Host interface and setup** | Python host API, `open27 serve`, command-line tool, a guided setup page and dashboard; first release (v0.1.0) | R13, R14, R15 |
 | **4. Provider mode** | OpenAI-compatible bridge; configuring and restoring the device's `local_harness` setup; a provider step in the setup page | R9 |
 
+## Next release
+
+- **API keys in the OS keychain.** Keep saved services' API keys in Windows Credential Manager, the macOS Keychain or the Linux secret service (via the `keyring` package) instead of `services.json`, with a fallback to the file where no keychain exists (headless Linux, Raspberry Pi) and a one-time move of existing keys. Key access is already confined to `ServiceStore.key()` and its `api_key` arguments.
+- **Sovereignty checks on hardware.** With all four jobs on local services: does conversation work with CODIE's internet blocked (R7), and which outside addresses does CODIE contact? Also: does CODIE still answer when spoken to directly while the app leads?
+
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the full requirement list and [HOST_CONTRACT.md](HOST_CONTRACT.md) for the interface hosts build against.
 
 ## Status

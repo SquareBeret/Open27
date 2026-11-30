@@ -139,3 +139,54 @@ def create_shortcut() -> Path:
     if desktop.is_dir():
         shutil.copy(path, desktop / "open27.desktop")
     return path
+
+
+# ----- start with this computer -----
+AUTOSTART_NAME = "Open27"
+
+
+def _autostart_command() -> list[str]:
+    """The windowless launcher without opening the page (it just starts the background service)."""
+    return _launcher_command() + ["--no-browser"]
+
+
+def autostart_path() -> Path:
+    if sys.platform == "win32":
+        appdata = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / f"{AUTOSTART_NAME}.lnk"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "LaunchAgents" / "com.squareberet.open27.plist"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart" / "open27.desktop"
+
+
+def autostart_enabled() -> bool:
+    return autostart_path().exists()
+
+
+def set_autostart(enabled: bool) -> Path:
+    """Start Open27's background service when the user logs in (or stop doing so). Returns the entry's path."""
+    path = autostart_path()
+    if not enabled:
+        if path.exists():
+            path.unlink()
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    command = _autostart_command()
+    if sys.platform == "win32":
+        q = lambda s: str(s).replace("'", "''")  # noqa: E731
+        args = " ".join(f'"{a}"' for a in command[1:])
+        ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{q(path)}');"
+              f"$s.TargetPath='{q(command[0])}';$s.Arguments='{q(args)}';$s.WindowStyle=7;"
+              "$s.Description='Open27 background service';$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, check=True)
+    elif sys.platform == "darwin":
+        items = "".join(f"<string>{a}</string>" for a in command)
+        path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+                        "<key>Label</key><string>com.squareberet.open27</string>"
+                        f"<key>ProgramArguments</key><array>{items}</array><key>RunAtLoad</key><true/></dict></plist>\n",
+                        encoding="utf-8")
+    else:
+        path.write_text("[Desktop Entry]\nType=Application\nName=Open27\nComment=Open27 background service\n"
+                        f"Exec={' '.join(command)}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", encoding="utf-8")
+    return path
