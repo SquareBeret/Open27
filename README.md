@@ -1,3 +1,5 @@
+![Open27](Documentation/images/open27-banner.png)
+
 # Open27
 
 **Open27 gives CODE27 owners control over who runs the conversation.**
@@ -7,8 +9,6 @@ Square Beret is releasing Open27, an open-source companion app for CODE27 owners
 Open27 gives you two choices you can make independently: which system orchestrates the interaction, and which services handle listening, thinking, speaking, and vision. You can keep CODIE in charge and choose the services it uses. You can also let your own app lead the conversation while keeping selected functions on CODIE's native routes.
 
 The first release includes guided pairing, configurable routing, a relay for local model servers, and a documented host interface for using CODIE's microphone, speaker, and avatar controls.
-
-<!-- Illustration goes here, e.g. ![How Open27 routes CODIE's jobs](Documentation/images/open27.png) -->
 
 ## Get started
 
