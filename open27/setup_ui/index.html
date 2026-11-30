@@ -11,10 +11,8 @@
   <title>Open27 Setup</title>
   <meta name="description" content="Bring your own brain to a CODE27 / CODIE companion device.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpolygon points='50,3 93,27 93,73 50,97 7,73 7,27' fill='%2339e58c'/%3E%3C/svg%3E">
-  <!-- Mock only: fonts load from Google here; the packaged UI will bundle them (OFL) so setup works offline. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+  <!-- Fonts are bundled (SIL OFL, see fonts/), so the page never contacts a font service. -->
+  <link rel="stylesheet" href="fonts.css">
   <link rel="stylesheet" href="theme.css">
   <script>
     (function () {

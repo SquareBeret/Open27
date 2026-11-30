@@ -40,7 +40,7 @@ open27-app = "open27.launcher:main"
 include = ["open27*"]
 
 [tool.setuptools.package-data]
-open27 = ["data/*.json", "setup_ui/*"]
+open27 = ["data/*.json", "setup_ui/*", "setup_ui/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

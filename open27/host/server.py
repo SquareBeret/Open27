@@ -752,7 +752,7 @@ def create_app(service: Service | None = None) -> Starlette:
             html = html.replace("</head>", f"  {meta}\n</head>", 1)
         # The page itself is never cached; stamping the build on its script and styles makes browsers fetch new ones
         # after an update instead of running a cached copy against the new service.
-        for asset in ("theme.css", "app.js"):
+        for asset in ("fonts.css", "theme.css", "app.js"):
             html = html.replace(f'"{asset}"', f'"{asset}?v={svc.build}"')
         return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                            "X-Frame-Options": "DENY"})
