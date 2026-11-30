@@ -5,6 +5,7 @@
 # Run `python scripts/check_release.py` before pushing the tag.
 
 name: Release
+run-name: Release ${{ github.ref_name }}
 
 on:
   push:
