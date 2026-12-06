@@ -81,8 +81,10 @@
   });
 
   // Sample data for the page without a running service.
+  var MOCK_LLM_CONTROLS = [{ key: "max_output_tokens", value_type: "number", min: 1 }, { key: "reasoning_effort", value_type: "string", choices: ["low", "medium", "high"] }];
   var MOCK_CATALOG = [
-    { id: "custom_openai_compatible", name: "Custom OpenAI-compatible", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "", editable_base_url: true, local_server: true, key: "optional" },
+    { id: "custom_openai_compatible", name: "Custom OpenAI-compatible", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "", editable_base_url: true, local_server: true, key: "optional",
+      controls: { llm: MOCK_LLM_CONTROLS, vlm: MOCK_LLM_CONTROLS, memory: MOCK_LLM_CONTROLS, asr: [], tts: [{ key: "speed", value_type: "number", min: 0.25, max: 4 }] } },
     { id: "qwen", name: "Alibaba Cloud (Qwen)", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "https://dashscope-intl.aliyuncs.com", editable_base_url: true, local_server: false, key: "required" },
     { id: "anthropic", name: "Anthropic (Claude)", capabilities: ["llm", "vlm"], default_base_url: "https://api.anthropic.com/v1", editable_base_url: false, key: "required" },
     { id: "openai", name: "OpenAI", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "https://api.openai.com/v1", editable_base_url: false, key: "required" },
@@ -91,18 +93,25 @@
     { id: "s-ollama", name: "Ollama on my PC", provider_id: "custom_openai_compatible", base_url: "http://192.168.1.20:11434/v1", is_app: false, has_key: false },
     { id: "s-grok", name: "Grok", provider_id: "xai", base_url: "", is_app: false, has_key: true }];
   var MOCK_ROUTES = { llm: { target: "provider", service_id: "s-ollama", model: "qwen3:14b" }, vlm: { target: "company_cloud" },
-                      asr: { target: "company_cloud" }, tts: { target: "company_cloud" } };
-  var mockApplied = true;
+                      asr: { target: "company_cloud" }, tts: { target: "company_cloud" }, memory: { target: "conversation" } };
+  var mockApplied = true, mockPairAt = 0;
   var MOCK_CONFIGS = [{ id: "c-private", name: "Private evenings", orchestrator: "codie", problems: {},
                         routes: { llm: { target: "service", service_id: "s-ollama", model: "qwen3:14b" }, asr: { target: "cloud" }, tts: { target: "cloud" }, vlm: { target: "cloud" } } }];
   function mockRouting() {
-    var routes = ["llm", "vlm", "asr", "tts"].map(function (c) {
+    var routes = ["llm", "vlm", "asr", "tts", "memory"].map(function (c) {
       var r = MOCK_ROUTES[c], svc = MOCK_SERVICES.filter(function (x) { return x.id === r.service_id; })[0];
-      return { capability: c, target: r.target, model: r.model || null, voice: r.voice || null, service_id: svc ? svc.id : null,
+      var route = { capability: c, target: r.target, model: r.model || null, voice: r.voice || null, service_id: svc ? svc.id : null, options: r.options || {},
                service_name: svc ? svc.name : null, provider: svc ? svc.provider_id : null, base_url: svc ? svc.base_url : null };
+      if (c === "llm" || c === "memory") {
+        var via = r.target === "conversation" ? MOCK_ROUTES.llm : r;
+        if (via.target === "provider") route.evidence = { observable: true, sent: { reasoning_effort: (via.options || {}).reasoning_effort, max_tokens: (via.options || {}).max_output_tokens },
+          reply: c === "memory" ? { finish_reason: "stop", tool_calls: 0, content_chars: 2, reasoning_chars: 1840 } : { finish_reason: "stop", tool_calls: 0, content_chars: 212, reasoning_chars: 0 } };
+      }
+      return route;
     });
-    return { backend: "cloud", architecture: "chained", applied: mockApplied, routes: routes, in_charge: state.mode === "body" ? "app" : "codie",
-             uses_code27_cloud: routes.filter(function (r) { return r.target === "company_cloud"; }).map(function (r) { return r.capability; }) };
+    var llmTarget = MOCK_ROUTES.llm.target;
+    return { backend: "local_harness", services_ignored: false, architecture: "chained", architecture_name: "Speech Pipeline", editable: true, applied: mockApplied, routes: routes, in_charge: state.mode === "body" ? "app" : "codie",
+             uses_code27_cloud: routes.filter(function (r) { return (r.target === "conversation" ? llmTarget : r.target) === "company_cloud"; }).map(function (r) { return r.capability; }) };
   }
   var MOCK_CONFIRMS = { tone: ["voice.playback"], roundtrip: ["voice.capture", "voice.playback"], lights: ["lights.switch"],
                         animate: ["animation.preview"], screen: ["screen.power"], expression: ["expression.test"] };
@@ -157,10 +166,15 @@
     testService: function (id, sid) { return api("POST", "/v1/devices/" + id + "/services/" + sid + "/test"); },
     routing: function (id) { return api("GET", "/v1/devices/" + id + "/routing"); },
     applyRouting: function (id, body) { return api("POST", "/v1/devices/" + id + "/routing", body); },
+    promptSettings: function (id) { return api("GET", "/v1/devices/" + id + "/prompt-settings"); },
     setInCharge: function (id, who) { return api("PUT", "/v1/devices/" + id + "/in-charge", { who: who }); },
     stop: function () { return api("POST", "/v1/shutdown"); },
     restart: function () { return api("POST", "/v1/restart"); },
     reachability: function (body) { return api("POST", "/v1/reachability", body); },
+    appPairingCheck: function (body) { return api("POST", "/v1/app-pairing/check", body); },
+    startAppPairing: function (body) { return api("POST", "/v1/app-pairing", body); },
+    appPairing: function (pid) { return api("GET", "/v1/app-pairing/" + pid); },
+    cancelAppPairing: function (pid) { return api("DELETE", "/v1/app-pairing/" + pid); },
     autostart: function () { return api("GET", "/v1/autostart"); },
     setAutostart: function (on) { return api("PUT", "/v1/autostart", { enabled: on }); },
     setAutoFallback: function (on) { return api("PUT", "/v1/settings", { auto_fallback: on }); },
@@ -185,22 +199,24 @@
     provRestore: function () {
       mockApplied = false;
       ["llm", "vlm", "asr", "tts"].forEach(function (c) { MOCK_ROUTES[c] = { target: "company_cloud" }; });
+      MOCK_ROUTES.memory = { target: "conversation" };
+      state.mode = "provider";
       return wait(400, Object.assign({ restored: true }, mockRouting()));
     },
     services: function () { return wait(80, { services: MOCK_SERVICES.slice() }); },
     createService: function (body) {
       var svc = { id: "s-" + Date.now().toString(36), name: body.name, provider_id: body.provider_id, base_url: body.base_url || "",
-                  is_app: !!body.is_app, has_key: !!body.api_key };
+                  is_app: !!body.is_app, relay: !!body.relay, has_key: !!body.api_key };
+      if (svc.relay) svc.relay_address = "192.168.1.20:" + (+((svc.base_url.match(/:(\d+)/) || [0, 8000])[1]) + 1);
       MOCK_SERVICES.push(svc);
       return wait(200, svc);
     },
     updateService: function (sid, body) {
       var svc = MOCK_SERVICES.filter(function (x) { return x.id === sid; })[0];
-      svc.name = body.name; svc.base_url = body.base_url || ""; svc.is_app = !!body.is_app;
-      if (body.api_key) svc.has_key = true;
+      svc.name = body.name; svc.base_url = body.base_url || ""; svc.is_app = !!body.is_app;      if (body.api_key) svc.has_key = true;
       return wait(200, svc);
     },
-    deleteService: function (sid) { MOCK_SERVICES = MOCK_SERVICES.filter(function (x) { return x.id !== sid; }); return wait(150, { deleted: true }); },
+    deleteService: function (sid) { MOCK_SERVICES =MOCK_SERVICES.filter(function (x) { return x.id !== sid; }); return wait(150, { deleted: true }); },
     testService: function (id, sid) {
       var svc = MOCK_SERVICES.filter(function (x) { return x.id === sid; })[0];
       var bad = /localhost|127\.0\.0\.1/.test(svc.base_url || "");
@@ -210,10 +226,15 @@
         : { ok: true, models: models, capabilities: {} } });
     },
     routing: function () { return wait(120, mockRouting()); },
+    promptSettings: function () {
+      return wait(100, { system_prompt: "", sections: { about_me: true, background_model: true, character: true, conversation_rules: true, dialogue_state: true, diary: true,
+        historical_visual: true, history: true, memory: true, music: true, rendered_visual: true, rolling_summary: true, runtime: true, system_prompt: false, tools: true } });
+    },
     applyRouting: function (id, body) {
       Object.keys(body.routes).forEach(function (c) {
         var r = body.routes[c];
-        MOCK_ROUTES[c] = r.target === "cloud" ? { target: "company_cloud" } : { target: "provider", service_id: r.service_id, model: r.model, voice: r.voice };
+        MOCK_ROUTES[c] = r.target === "cloud" ? { target: "company_cloud" } : r.target === "language" ? { target: "conversation" }
+          : { target: "provider", service_id: r.service_id, model: r.model, voice: r.voice, options: r.options || {} };
       });
       mockApplied = true;
       return wait(500, mockRouting());
@@ -240,6 +261,15 @@
     unpair: function () { return wait(200, { removed: true }); },
     stop: function () { return wait(200, { stopping: true }); },
     reachability: function () { return wait(300, { local: true, network: false, suggest_relay: true, on_this_computer: true }); },
+    appPairingCheck: function () { return wait(300, { supported: true, app_name: "My app", replaces: null, replaces_name: null }); },
+    startAppPairing: function () { mockPairAt = Date.now(); return wait(300, { pairing_id: "mock-pair", code: "482913", app_name: "My app", replaces: null, expires_in_s: 120 }); },
+    appPairing: function () {
+      if (Date.now() - mockPairAt < 3000) return wait(100, { pairing_id: "mock-pair", state: "pending", code: "482913", app_name: "My app" });
+      var svc = MOCK_SERVICES.filter(function (x) { return x.id === "s-myapp"; })[0];
+      if (!svc) { svc = { id: "s-myapp", name: "My app", provider_id: "custom_openai_compatible", base_url: "http://127.0.0.1:8000/v1", is_app: true, relay: true, relay_address: "192.168.1.20:8001", has_key: true }; MOCK_SERVICES.push(svc); }
+      return wait(100, { pairing_id: "mock-pair", state: "saved", service_id: svc.id, app_name: "My app" });
+    },
+    cancelAppPairing: function () { mockPairAt = 0; return wait(100, { state: "cancelled" }); },
     autostart: function () { return wait(50, { enabled: false }); },
     setAutostart: function (on) { return wait(150, { enabled: on }); },
     setAutoFallback: function (on) { return wait(150, { auto_fallback: on }); },
@@ -277,6 +307,11 @@
         '<span class="hex-node">' + mark + "</span>" +
         '<span class="text"><span class="label">' + s.title + '</span><span class="sub">' + s.sub + "</span></span></button></li>";
     }).join("");
+    $("#diagnostic-shortcuts").innerHTML = '<p class="eyebrow">Diagnostics</p>' +
+      [["tests", "Testing"], ["comms", "Comms"], ["errors", "Errors / activity"]].map(function (item) {
+        return '<button class="btn ghost" type="button" data-diagnostic="' + item[0] + '"' +
+          (!data.deviceId ? ' disabled' : '') + (state.diag && (state.diagSection || "tests") === item[0] ? ' aria-current="page"' : '') + '>' + item[1] + '</button>';
+      }).join("");
   }
 
   function header(i, title, lede) {
@@ -574,7 +609,14 @@
     var legend = '<div class="row ft-legend">' + ["ok", "fail", "unknown", "na"].map(function (s) {
       return '<span class="row" style="gap:6px">' + indicator(s) + '<span class="muted small">' + STATUS_LABEL[s] + "</span></span>";
     }).join("") + "</div>";
-    var errPanel = logPanel();
+    var errPanel = '<div class="row comms-tabs" role="tablist" aria-label="Diagnostic logs">' +
+      '<button class="btn' + (data.comms.tab === "errors" ? ' primary' : '') + '" role="tab" aria-selected="' + (data.comms.tab === "errors") + '" data-act="diag-errors">Errors / activity</button>' +
+      '<button class="btn' + (data.comms.tab === "comms" ? ' primary' : '') + '" role="tab" aria-selected="' + (data.comms.tab === "comms") + '" data-act="diag-comms">Comms</button></div>' +
+      (data.comms.tab === "comms" ? commsPanel() : logPanel());
+    if (state.diagSection && state.diagSection !== "tests") {
+      return '<div><p class="eyebrow">Diagnostics</p><h1>' + (data.comms.tab === "comms" ? "Communications" : "Errors / activity") + '</h1></div>' +
+        messages() + offlineNotice() + errPanel;
+    }
     return '<div><p class="eyebrow">Testing &amp; diagnostics</p><h1>Test ' + esc((data.device && data.device.name) || "CODIE") + '</h1><p class="lede">' +
       "Run any test as often as you like. Each one puts back what it changed, except switching character. Your answers are remembered for this device.</p></div>" +
       messages() + offlineNotice() +
@@ -586,6 +628,106 @@
 
   /* ----- activity log (kept by the service) ----- */
   data.log = { entries: [], lastId: 0, problemsOnly: false, interval: 30, loaded: false };
+  data.comms = { tab: "errors", entries: [], lastId: 0, generation: null, loaded: false, paused: false,
+    enabled: true, content: false, repair: false, openIds: [], scrollTop: 0, kind: "", phase: "", problems: false, allDevices: false, dropped: 0, storage_errors: 0, relays: [], error: "" };
+  var commsPolling = false;
+
+  function commsRows() {
+    var C = data.comms;
+    var rows = C.entries.filter(function (e) {
+      return (!C.kind || e.kind === C.kind) && (!C.phase || e.phase === C.phase) &&
+        (!C.problems || e.phase === "error" || e.phase === "gap" || ["failed", "unknown", "timeout", "unreachable", "not_json", "schema_mismatch", "invalid_arguments", "invalid_tool_call", "incomplete_response", "invalid_response", "invalid_message", "ambiguous_choices", "invalid_json", "unparsed"].indexOf(e.status) >= 0);
+    });
+    if (!C.loaded) return '<p class="muted small">Reading communications…</p>';
+    if (!rows.length) return '<p class="muted small">No communications match these filters. Collection starts when Open27 starts; direct cloud traffic is outside coverage.</p>';
+    return rows.map(function (e) {
+      var problem = e.phase === "error" || e.status === "failed" || e.status === "unknown";
+      return '<details class="comms-message' + (problem ? ' problem' : '') + '" data-comms-id="' + e.id + '"><summary>' +
+        '<span class="tag mono">' + esc(logTime(e.at_ms)) + '</span><span class="comms-route">' + esc(e.origin || "unknown") + ' → ' + esc(e.destination || "unknown") +
+        '<span class="muted small">' + esc([e.kind, e.phase, e.method, e.endpoint || e.topic, e.model, e.status, e.status_code,
+          e.duration_ms != null ? e.duration_ms + " ms" : ""].filter(function (x) { return x !== undefined && x !== ""; }).join(" · ")) + '</span></span></summary>' +
+        '<pre class="mono">' + esc(JSON.stringify(e, null, 2)) + '</pre></details>';
+    }).join("");
+  }
+  function commsStatus() {
+    var C = data.comms;
+    return (C.paused ? "View paused · " : "Updating every 2 s · ") + (C.enabled ? "Collecting" : "Collection stopped") +
+      (C.content ? " · Content capture ON" : " · Metadata only") + " · Last 500 records · " + C.dropped + " dropped · " + C.storage_errors + " storage errors" +
+      (C.error ? " · " + C.error : "");
+  }
+  function commsPanel() {
+    var C = data.comms;
+    return '<div class="panel"><div class="panel-body stack"><div><h2 style="margin:0">Communications</h2>' +
+      '<p class="muted small">Shows traffic handled by Open27. Direct CODIE internet traffic is not observed.</p>' +
+      '<p id="comms-status" class="small" role="status">' + esc(commsStatus()) + '</p></div>' +
+      '<div class="row comms-controls"><button class="btn" data-act="comms-pause">' + (C.paused ? "Resume view" : "Pause view") + '</button>' +
+      '<button class="btn" data-act="comms-collect">' + (C.enabled ? "Stop collection" : "Start collection") + '</button>' +
+      '<button class="btn" data-act="comms-clear">Clear history</button></div>' +
+      '<label class="row check-row"><input type="checkbox" data-comms="content"' + (C.content ? ' checked' : '') + '> Capture message content (opt-in)</label>' +
+      '<p class="muted small">Content may include private conversations and tool arguments. Sanitized previews are kept locally until cleared or displaced by newer records. Credentials and media are omitted. Content capture resets on restart; disabling it keeps existing history. JSON and streamed replies are captured only on Open27 relays, including CodieAnswers when routed through one.</p>' +
+      '<label class="row check-row"><input type="checkbox" data-comms="repair"' + (C.repair ? ' checked' : '') + '> Repair maintenance response formats (opt-in)</label>' +
+      '<p class="muted small">Only required memory and dialogue-state tool calls are eligible. Plain JSON must match the requested schema; ambiguous output stays unchanged. Bounded JSON and streamed replies, no retries. Applies to Open27 provider relays and stays on, across restarts, until you turn it off. Content capture is separate.</p>' +
+      '<div class="row comms-controls"><label>Type <select class="input" data-comms="kind">' +
+      [["", "All types"], ["command", "Host commands"], ["http", "Device HTTP"], ["event", "Device events"], ["relay", "Provider relay"], ["adapter", "Response checks"], ["lifecycle", "Collection"]].map(function (x) {
+        return '<option value="' + x[0] + '"' + (C.kind === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join("") + '</select></label>' +
+      '<label>Direction <select class="input" data-comms="phase">' + [["", "Both directions"], ["send", "Send / request"], ["receive", "Receive / response"]].map(function (x) {
+        return '<option value="' + x[0] + '"' + (C.phase === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join("") + '</select></label>' +
+      '<label class="row check-row"><input type="checkbox" data-comms="problems"' + (C.problems ? ' checked' : '') + '> Failures only</label>' +
+      '<label class="row check-row"><input type="checkbox" data-comms="allDevices"' + (C.allDevices ? ' checked' : '') + '> All devices</label></div>' +
+      '<div id="comms-rows" class="comms-list">' + commsRows() + '</div>' +
+      '<details><summary>Relay totals (aggregate, not message counts)</summary><pre id="comms-relays" class="mono">' + esc(JSON.stringify(C.relays, null, 2)) + '</pre></details>' +
+      '<p class="muted small">Expand a record for identifiers and available content. Host commands and their HTTP attempts are separate records linked by correlation ID. Device events may have no matching ID. Caller addresses identify a peer, not a verified app.</p></div></div>';
+  }
+  function updateCommsView() {
+    var root = $("#comms-rows");
+    if (!root) return;
+    var open = Array.prototype.map.call(root.querySelectorAll("details[open]"), function (e) { return e.dataset.commsId; });
+    var scroll = root.scrollTop;
+    root.innerHTML = commsRows();
+    root.querySelectorAll("details").forEach(function (e) { e.open = open.indexOf(e.dataset.commsId) >= 0; });
+    root.scrollTop = scroll;
+    $("#comms-status").textContent = commsStatus();
+    $("#comms-relays").textContent = JSON.stringify(data.comms.relays, null, 2);
+  }
+  function pollComms(force) {
+    var C = data.comms;
+    if (commsPolling || (!force && (!state.diag || C.tab !== "comms" || C.paused))) return Promise.resolve();
+    commsPolling = true;
+    var path = "/v1/comms?limit=500&since=" + C.lastId + (C.allDevices ? "" : "&device_id=" + encodeURIComponent(data.deviceId || ""));
+    var job = LIVE ? api("GET", path) : wait(10, { entries: [{ id: 1, at_ms: Date.now(), kind: "relay", phase: "send", origin: "CODIE (sample)",
+      destination: "http://127.0.0.1:11434", endpoint: "/v1/chat/completions", status: "observed", preview: { model: "CodieAnswers", tool_choice: "required" } }],
+      enabled: C.enabled, content: C.content, repair: C.repair, generation: "sample", dropped: 0, storage_errors: 0, relays: [] });
+    return job.then(function (r) {
+      var reset = C.generation !== null && C.generation !== r.generation;
+      if (reset) { C.entries = []; C.lastId = 0; }
+      C.generation = r.generation;
+      ["enabled", "content", "repair", "dropped", "storage_errors", "relays"].forEach(function (k) { C[k] = r[k]; });
+      var fresh = r.entries || [];
+      var ids = {};
+      C.entries = fresh.concat(C.entries).filter(function (e) { if (ids[e.id]) return false; ids[e.id] = true; return true; }).slice(0, 500);
+      if (fresh.length) C.lastId = fresh[0].id;
+      C.loaded = true; C.error = "";
+      updateCommsView();
+      commsPolling = false;
+      if (reset) return pollComms(true);
+    }).catch(function (err) { C.error = err.message; updateCommsView(); commsPolling = false; });
+  }
+  setInterval(function () { pollComms(false); }, 2000);
+  document.addEventListener("change", function (e) {
+    var key = e.target.dataset && e.target.dataset.comms;
+    if (!key) return;
+    var C = data.comms;
+    if (key === "content" || key === "repair") {
+      var enabled = e.target.checked;
+      (LIVE ? api("PUT", "/v1/comms", key === "repair" ? { repair: enabled } : { content: enabled }) : wait(0, {})).then(function () {
+        C[key] = enabled; render(); if (!C.paused) pollComms(false);
+      }, function (err) { data.error = err.message; render(); });
+    } else {
+      C[key] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+      if (key === "allDevices") { C.entries = []; C.lastId = 0; C.loaded = false; pollComms(true); }
+      updateCommsView();
+    }
+  });
   var logTimer = null;
 
   // "14:05" today, "Nov 28, 14:05" otherwise.
@@ -689,15 +831,17 @@
     if (key === "animateContext") { data.options.animateList = null; render(); loadOptions("animate", { context: sel.value }); }
   });
 
-  function openDiag() {
+  function openDiag(autoChecks) {
+    if (autoChecks !== false) state.diagSection = "tests";
     state.diag = true; data.error = ""; render(); window.scrollTo(0, 0);
     if (!data.deviceId) return;
-    refreshCapabilities();
     watchLog();
+    if (state.diagSection && state.diagSection !== "tests") return;
+    refreshCapabilities();
     backend.checkRuns(data.deviceId).then(function (runs) { data.lastRuns = runs; render(); }, function () {});
     FEATURE_TESTS.forEach(function (t) { if (t.picker) loadOptions(t.check); });
     if (!data.brain.status) backend.routing(data.deviceId).then(function (st) { data.brain.status = st; render(); }, function () {});
-    if (!data.auto.items.length) runAutoChecks();
+    if (autoChecks !== false && !data.auto.items.length) runAutoChecks();
   }
 
   function offlineNotice() {
@@ -711,11 +855,19 @@
     { id: "llm", name: "Language model", plain: "language model", side: "left", row: 0 },
     { id: "asr", name: "Speech recognition", plain: "speech recognition", side: "left", row: 1 },
     { id: "tts", name: "CODIE's voice", plain: "voice", side: "right", row: 0 },
-    { id: "vlm", name: "Vision", plain: "vision", side: "right", row: 1 }
+    { id: "vlm", name: "Vision", plain: "vision", side: "right", row: 1 },
+    { id: "memory", name: "Memory", plain: "memory", side: "left", row: 2 }  // CR18: summaries, memories and the diary (native Maintenance Model)
   ];
+  // Memory uses whatever the language model can: same services, same settings.
+  function capOf(job) { return job === "memory" ? "llm" : job; }
+  function defaultRoute(job) { return { target: job === "memory" ? "language" : "cloud" }; }
   var JOB_BY_ID = {};
   JOBS.forEach(function (j) { JOB_BY_ID[j.id] = j; });
   var LOCAL_LABEL = "A server on your network (Ollama, LM Studio, llama.cpp…)";
+  // "Your own app" in the Type list: saved as the OpenAI-compatible server type with is_app set.
+  var APP_TYPE = "app", APP_LABEL = "Your own app (it answers in OpenAI's format)";
+  function localEntry() { return (data.brain.catalog || []).filter(function (c) { return c.local_server; })[0] || null; }
+  function formEntry(f) { return f.provider_id === APP_TYPE ? localEntry() : catalogEntry(f.provider_id); }
 
   // Same rule as open27.provider.is_local_address: private, loopback or link-local address, or a .local/.lan name.
   function isLocalUrl(url) {
@@ -739,7 +891,7 @@
   }
   function supports(s, job) {
     var entry = catalogEntry(s.provider_id);
-    return !!entry && entry.capabilities.indexOf(job) >= 0;
+    return !!entry && entry.capabilities.indexOf(capOf(job)) >= 0;
   }
   function providerLabel(id) {
     var entry = catalogEntry(id);
@@ -751,39 +903,57 @@
     var out = {};
     JOBS.forEach(function (j) {
       var r = status && status.routes ? status.routes.filter(function (x) { return x.capability === j.id; })[0] : null;
-      if (r && r.target === "provider" && r.service_id) out[j.id] = { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "" };
+      if (r && r.target === "provider" && r.service_id) out[j.id] = { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "", options: cleanOptions(r.options) };
       else if (r && r.target === "provider") out[j.id] = { target: "other", label: (r.provider || "another profile") + (r.model ? " · " + r.model : "") };
-      else out[j.id] = { target: "cloud" };
+      else if (r && r.target === "conversation") out[j.id] = { target: "language" };
+      else out[j.id] = r ? { target: "cloud" } : defaultRoute(j.id);
     });
+    return out;
+  }
+  // Options without unset entries, keys sorted, so two routes compare by what they would send.
+  function cleanOptions(o) {
+    var out = {};
+    Object.keys(o || {}).sort().forEach(function (k) { if (o[k] !== "" && o[k] != null) out[k] = o[k]; });
     return out;
   }
   function sameRoute(a, b) {
     if (!a || !b || a.target !== b.target) return false;
     if (a.target !== "service") return true;
-    return a.service_id === b.service_id && (a.model || "") === (b.model || "") && (a.voice || "") === (b.voice || "");
+    return a.service_id === b.service_id && (a.model || "") === (b.model || "") && (a.voice || "") === (b.voice || "") &&
+      JSON.stringify(cleanOptions(a.options)) === JSON.stringify(cleanOptions(b.options));
+  }
+  // The route as the API takes it (apply and saved configurations).
+  function routeBody(r) {
+    if (r.target === "cloud" || r.target === "language") return { target: r.target };
+    return { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "", options: cleanOptions(r.options) };
   }
   function changedJobs() {
     var b = data.brain, now = routesFromStatus(b.status);
     if (!b.draft) return [];
     return JOBS.map(function (j) { return j.id; }).filter(function (id) { return !sameRoute(b.draft[id], now[id]); });
   }
-  function jobWhere(route) {
+  function jobWhere(route, draft) {
+    if (route && route.target === "language") return jobWhere(draft && draft.llm, draft);  // Memory on the language model goes where it goes
     if (!route || route.target === "cloud") return "code27";
     if (route.target === "other") return "outside";
     var s = serviceById(route.service_id);
+    if (s && s.is_app) return "app";  // your app handles it: its own service, or its own thinking when it orchestrates
     return s ? serviceWhere(s) : "outside";
   }
   function privacyOf(draft) {
     var jobs = {};
-    JOBS.forEach(function (j) { jobs[j.id] = jobWhere(draft && draft[j.id]); });
+    JOBS.forEach(function (j) { jobs[j.id] = jobWhere(draft && draft[j.id], draft); });
     var values = JOBS.map(function (j) { return jobs[j.id]; });
-    var level = values.every(function (v) { return v === "local"; }) ? "private" : values.every(function (v) { return v === "code27"; }) ? "code27" : "partial";
+    var level = values.every(function (v) { return v === "local"; }) ? "private"
+      : values.every(function (v) { return v === "local" || v === "app"; }) ? "app"
+      : values.every(function (v) { return v === "code27"; }) ? "code27" : "partial";
     return { level: level, jobs: jobs };
   }
   function inCharge() { return state.mode === "body" ? "app" : "codie"; }
 
   function routeLabel(route) {
     if (!route || route.target === "cloud") return "CODE27 cloud";
+    if (route.target === "language") return "Same as the language model";
     if (route.target === "other") return "Set outside Open27 (" + route.label + ")";
     var s = serviceById(route.service_id);
     return (s ? s.name : "A deleted service") + (route.model ? " · " + route.model : "");
@@ -791,10 +961,11 @@
 
   /* diagram (CR11): CODE27 cloud left, service cards between, CODIE centre with a box per job, your app right */
   var DIAGRAM_ROWS = [
-    { id: "asr", short: "Hearing" }, { id: "llm", short: "Language" }, { id: "tts", short: "Voice" }, { id: "vlm", short: "Vision" }
+    { id: "asr", short: "Hearing" }, { id: "llm", short: "Language" }, { id: "memory", short: "Memory" }, { id: "tts", short: "Voice" }, { id: "vlm", short: "Vision" }
   ];
+  var LLM_ROW = 1;
   // What crosses between CODIE and your app for a job your app handles: [to the app, back to CODIE].
-  var APP_FLOW = { asr: ["mic audio", "text"], llm: ["text", "reply"], tts: ["reply text", "speech"], vlm: ["camera", "description"] };
+  var APP_FLOW = { asr: ["mic audio", "text"], llm: ["text", "reply"], memory: ["conversation", "memory update"], tts: ["reply text", "speech"], vlm: ["camera", "description"] };
   var TAN60 = Math.sqrt(3);
 
   // A horizontal run, a 60-degree diagonal to the target height, then a horizontal run in.
@@ -822,7 +993,7 @@
   function diagramSvg() {
     var b = data.brain, draft = b.draft || {}, changes = changedJobs(), health = (b.status && b.status.health) || {};
     var appOrchestrates = inCharge() === "app";
-    var W = 1100, top = 90, rowH = 94, r0 = 238, bottom = r0 + 3 * rowH + 90;
+    var W = 1100, top = 90, rowH = 94, r0 = 238, bottom = r0 + (DIAGRAM_ROWS.length - 1) * rowH + 90;
     var cloud = { x: 30, y: 150, w: 170, h: bottom - 190 }, codie = { x: 550, y: top, w: 190, h: bottom - top }, app = { x: 880, y: top, w: 200, h: bottom - top };
     var H = bottom + (appOrchestrates ? 80 : 30);
     var rowY = function (i) { return r0 + i * rowH; };
@@ -830,7 +1001,8 @@
     // where each job goes: the cloud, a service card, or your app
     var cards = [], cardOf = {}, appNames = [];
     var dest = DIAGRAM_ROWS.map(function (row, i) {
-      var r = draft[row.id] || { target: "cloud" };
+      var r = draft[row.id] || defaultRoute(row.id);
+      if (r.target === "language") return { kind: "same", route: r };
       if (r.target === "cloud") return { kind: "code27", route: r };
       var s = r.target === "service" ? serviceById(r.service_id) : null;
       if (s && s.is_app) { if (appNames.indexOf(s.name) < 0) appNames.push(s.name); return { kind: "app", route: r, service: s }; }
@@ -844,6 +1016,10 @@
       }
       cardOf[key].rows.push(i);
       return { kind: cardOf[key].where === "local" ? "local" : "outside", route: r, card: cardOf[key], service: s };
+    });
+    // Memory on the language model goes wherever Language goes, your app included.
+    if (dest[LLM_ROW].kind === "app") dest = dest.map(function (d) {
+      return d.kind === "same" ? { kind: "app", route: dest[LLM_ROW].route, service: dest[LLM_ROW].service, same: true } : d;
     });
     var appInPlay = appOrchestrates || dest.some(function (d) { return d.kind === "app"; });
 
@@ -912,8 +1088,14 @@
         svg += liveTrace("M" + (bx + bw) + " " + y + " H" + ax, "app") +
           '<text class="rm-tag c-app-text" x="' + ((bx + bw + ax) / 2) + '" y="' + (y - 9) + '" text-anchor="middle">' + flow[0] + " →</text>" +
           '<text class="rm-tag c-app-text" x="' + ((bx + bw + ax) / 2) + '" y="' + (y + 19) + '" text-anchor="middle">← ' + flow[1] + "</text>";
-        svg += jobBox(ax, aw, "app", d.route.model ? d.service.name + " · " + d.route.model : "handled by your app");
+        svg += jobBox(ax, aw, "app", d.same ? "same as Language" : d.route.model ? d.service.name + " · " + d.route.model : "handled by your app");
         svg += '<path class="rm-trace idle" d="M' + (cloud.x + cloud.w) + " " + y + " H" + (cloud.x + cloud.w + 28) + '"/>';
+      } else if (d.kind === "same") {
+        // Memory on the language model: a short link up to the Language box, no trace of its own.
+        var inherit = dest[LLM_ROW].kind, ly = rowY(LLM_ROW);
+        svg += '<path class="rm-trace c-' + inherit + '" d="M' + (bx + bw / 2) + " " + (ly + bh / 2) + " V" + (y - bh / 2) + '"/>';
+        svg += '<path class="rm-trace idle" d="M' + (cloud.x + cloud.w) + " " + y + " H" + (cloud.x + cloud.w + 28) + '"/>';
+        svg += jobBox(bx, bw, inherit, "same as Language");
       } else if (d.kind === "code27") {
         svg += liveTrace("M" + bx + " " + y + " H" + (cloud.x + cloud.w), "code27");
         svg += jobBox(bx, bw, "code27", "CODE27 cloud");
@@ -934,67 +1116,306 @@
     return svg + "</svg>";
   }
 
+  // Models CODIE can reach on a service, fetched quietly the first time a job menu shows it.
+  // States: undefined (not asked), "loading", "failed", or the list itself in b.models.
+  function loadModels(ids) {
+    var b = data.brain;
+    b.modelState = b.modelState || {};
+    if (!data.deviceId) return;
+    ids.forEach(function (id) {
+      if (b.models[id] || b.modelState[id]) return;
+      b.modelState[id] = "loading";
+      backend.testService(data.deviceId, id).then(function (r) {
+        b.tests[id] = r.test;
+        if (r.test.ok && r.test.models && r.test.models.length) { b.models[id] = r.test.models; delete b.modelState[id]; }
+        else b.modelState[id] = "failed";
+        fillModels(id);
+        render();
+      }, function () { b.modelState[id] = "failed"; render(); });
+    });
+  }
+
+  // Jobs that picked this service before its models were known get its first model.
+  function fillModels(id) {
+    var b = data.brain, models = b.models[id] || [];
+    JOBS.forEach(function (j) {
+      var route = b.draft[j.id];
+      if (route && route.target === "service" && route.service_id === id && !route.model && models.length) route.model = models[0];
+    });
+  }
+
+  // One row per place a job can run: radio, name and description, and the model where it is ours to choose.
+  // A direct service (a model server, an online service): choose its model here.
+  // Your own app: it answers its own way, so there is nothing to choose; its one advertised name is used.
   function routeMenu() {
     var b = data.brain, job = JOB_BY_ID[b.menu];
     if (!job) return "";
-    var r = b.draft[job.id] || { target: "cloud" };
-    var opts = '<label class="route-opt"><input type="radio" name="route-' + job.id + '" data-route="' + job.id + '" value="cloud"' + (r.target === "cloud" ? " checked" : "") +
-      '><span><b>CODE27 cloud</b><small>CODIE\'s default</small></span></label>';
-    b.services.forEach(function (s) {
-      var ok = supports(s, job.id);
-      opts += '<label class="route-opt' + (ok ? "" : " disabled") + '"><input type="radio" name="route-' + job.id + '" data-route="' + job.id + '" value="' + esc(s.id) + '"' +
-        (r.target === "service" && r.service_id === s.id ? " checked" : "") + (ok ? "" : " disabled") + "><span><b>" + esc(s.name) + "</b><small>" +
-        (ok ? esc(providerLabel(s.provider_id)) + " · " + (serviceWhere(s) === "local" ? "on your network" : "outside service") : "This service type can't do " + job.plain) + "</small></span></label>";
-    });
-    if (r.target === "other") opts += '<p class="muted small" style="margin:0">Now: ' + esc(routeLabel(r)) + ". Pick one of the above to manage it here.</p>";
-    var detail = "";
-    if (r.target === "service") {
-      var models = b.models[r.service_id];
-      detail = '<div class="grid-2"><div class="field"><label for="route-model">Model</label>' +
-        (models && models.length
-          ? '<select id="route-model" class="input" data-route-model="' + job.id + '">' + models.map(function (m) { return "<option" + (m === r.model ? " selected" : "") + ">" + esc(m) + "</option>"; }).join("") +
-            (r.model && models.indexOf(r.model) < 0 ? "<option selected>" + esc(r.model) + "</option>" : "") + "</select>"
-          : '<input id="route-model" class="input mono" data-route-model="' + job.id + '" value="' + esc(r.model || "") + '" placeholder="Model name">' +
-            (data.deviceId ? '<button class="link-btn" type="button" data-act="b-test" data-service="' + esc(r.service_id) + '">List the models CODIE can reach</button>' : "")) + "</div>" +
-        (job.id === "tts" ? '<div class="field"><label for="route-voice">Voice</label><input id="route-voice" class="input mono" data-route-voice="tts" value="' + esc(r.voice || "") + '" placeholder="e.g. alloy"></div>' : "") +
-        "</div>";
+    var r = b.draft[job.id] || defaultRoute(job.id), state = b.modelState || {};
+    function row(value, checked, disabled, title, desc, side) {
+      return '<div class="route-row' + (checked ? " on" : "") + (disabled ? " disabled" : "") + '">' +
+        '<label class="route-pick"><input type="radio" name="route-' + job.id + '" data-route="' + job.id + '" value="' + esc(value) + '"' +
+        (checked ? " checked" : "") + (disabled ? " disabled" : "") + "><span><b>" + esc(title) + "</b><small>" + desc + "</small></span></label>" +
+        '<div class="route-side">' + side + "</div></div>";
     }
+    var rows = job.id === "memory"
+      ? row("language", r.target === "language", false, "Same as the language model", "CODIE's default · one model does both",
+          '<span class="muted small">' + esc(routeLabel(b.draft.llm)) + "</span>") +
+        row("cloud", r.target === "cloud", false, "CODE27 cloud", "CODIE's own model", '<span class="muted small">CODIE\'s own model</span>')
+      : row("cloud", r.target === "cloud", false, "CODE27 cloud", "CODIE's default", '<span class="muted small">CODIE\'s own model</span>');
+    b.services.forEach(function (s) {
+      var ok = supports(s, job.id), on = r.target === "service" && r.service_id === s.id, side = "";
+      var desc = ok ? esc(providerLabel(s.provider_id)) + " · " + (s.is_app ? "your app" : serviceWhere(s) === "local" ? "on your network" : "outside service")
+        : "This service type can't do " + esc(job.plain);
+      if (ok && s.is_app && state[s.id] === "failed") {
+        // Its list couldn't be read, so CODIE needs the name the app answers to.
+        side = '<input class="input mono route-model" aria-label="Name ' + esc(s.name) + ' answers to" data-route-model-for="' + esc(s.id) + '" data-route-job="' + job.id +
+          '" value="' + esc(on ? r.model || "" : "") + '" placeholder="CODIE couldn\'t ask it; type the name it answers to">';
+      } else if (ok && s.is_app) {
+        side = '<span class="muted small">' + esc(s.name) + " decides how it answers</span>";
+      } else if (ok) {
+        var models = b.models[s.id], chosen = on ? r.model : (models && models[0]) || "";
+        if (models && models.length) {
+          side = '<select class="input route-model" aria-label="Model on ' + esc(s.name) + '" data-route-model-for="' + esc(s.id) + '" data-route-job="' + job.id + '">' +
+            models.map(function (m) { return "<option" + (m === chosen ? " selected" : "") + ">" + esc(m) + "</option>"; }).join("") +
+            (chosen && models.indexOf(chosen) < 0 ? "<option selected>" + esc(chosen) + "</option>" : "") + "</select>";
+        } else if (state[s.id] === "loading") {
+          side = '<span class="muted small">Finding its models…</span>';
+        } else {
+          side = '<input class="input mono route-model" aria-label="Model on ' + esc(s.name) + '" data-route-model-for="' + esc(s.id) + '" data-route-job="' + job.id +
+            '" value="' + esc(on ? r.model || "" : "") + '" placeholder="' + (state[s.id] === "failed" ? "CODIE couldn't list them; type a model" : "Model name") + '">';
+        }
+      }
+      rows += row(s.id, on, !ok, s.name, desc, side);
+    });
+    if (r.target === "other") rows += '<p class="muted small" style="margin:0">Now: ' + esc(routeLabel(r)) + ". Pick one of the above to manage it here.</p>";
+    var voice = r.target === "service" && job.id === "tts" && !(serviceById(r.service_id) || {}).is_app
+      ? '<div class="field"><label for="route-voice">Voice</label><input id="route-voice" class="input mono" data-route-voice="tts" value="' + esc(r.voice || "") + '" placeholder="e.g. alloy"></div>' : "";
     return '<div class="panel sm route-menu"><div class="panel-body stack">' +
       '<div class="row" style="justify-content:space-between"><h3 style="margin:0">' + esc(job.name) + ": where does it run?</h3>" +
       '<button class="btn ghost" type="button" data-act="b-menu-close" style="min-height:32px;padding:0 12px">Done</button></div>' +
-      '<div class="route-opts" role="radiogroup" aria-label="' + esc(job.name) + '">' + opts + "</div>" +
-      (b.services.length ? "" : '<p class="muted small" style="margin:0">Add a service above to move this job off CODE27\'s cloud.</p>') + detail + "</div></div>";
+      '<div class="route-rows" role="radiogroup" aria-label="' + esc(job.name) + '">' + rows + "</div>" +
+      (b.services.length ? "" : '<p class="muted small" style="margin:0">Add a service above to move this job off CODE27\'s cloud.</p>') + voice +
+      memoryNotes(r) + optionControls(job.id, r) + settingStatus(job.id) + "</div></div>";
   }
 
+  // CR18: what Memory is, and what moving it means.
+  function memoryNotes(r) {
+    if (data.brain.menu !== "memory") return "";
+    var notes = ['<p class="muted small" style="margin:0">Memory is the model CODIE uses after and between conversations to write summaries, update what she remembers about you and keep her diary.</p>'];
+    var llm = data.brain.draft.llm || {}, llmApp = llm.target === "service" && (serviceById(llm.service_id) || {}).is_app;
+    if (r.target === "language" && llmApp)
+      notes.push('<div class="notice"><span><b>Memory goes to ' + esc(serviceById(llm.service_id).name) + " with Language.</b> It receives CODIE's memory requests too, " +
+        "which ask for the update as a tool call, and has to answer in that form. To keep Memory off the app, pick a service for it here.</span></div>");
+    if (r.target === "cloud") notes.push('<div class="notice warn"><span><b>Your conversations leave your network for this.</b> CODE27\'s cloud reads them to write CODIE\'s summaries, memories and diary.</span></div>');
+    if (r.target === "service" && llm.target === "service" && r.service_id === llm.service_id && r.model && r.model !== llm.model)
+      notes.push('<div class="notice"><span><b>A second model on the same server.</b> The server loads both models, or swaps between them, which needs more memory or adds a pause. Anything else sharing that server, such as another app, shares the load too.</span></div>');
+    else if (r.target === "service" && jobWhere(r, data.brain.draft) === "outside") notes.push('<div class="notice warn"><span>Summaries, memories and the diary will be written by an outside service, which reads your conversations to do it.</span></div>');
+    return notes.join("");
+  }
+
+  // Settings CODIE passes to the model, only those the catalog offers for this provider, job and format.
+  var OPTION_TEXT = {
+    reasoning_effort: ["Thinking depth", "How much the model thinks before it answers. Lower is faster. Some models ignore low and high. Off appears for servers on this computer: Open27 turns thinking off itself. The status below shows what happened."],
+    max_output_tokens: ["Reply length limit", "The most the model may write, in tokens. On many servers thinking counts too, so a low limit can cut replies short."],
+    speed: ["Speaking speed", "1 is normal."],
+    web_search: ["Web search", "Lets the model look things up on the web."]
+  };
+  function routeControls(job, r) {
+    if (!r || r.target !== "service") return [];
+    var s = serviceById(r.service_id);
+    if (!s || s.is_app) return [];  // an app answers with its own settings
+    var entry = catalogEntry(s.provider_id), controls = (entry && entry.controls && entry.controls[job]) || [];
+    // CODIE has no "off"; for a server on this computer Open27's relay turns thinking off itself.
+    if (!s.relay || (job !== "llm" && job !== "memory")) return controls;
+    return controls.map(function (c) {
+      return c.key === "reasoning_effort" && c.choices && c.choices.indexOf("off") < 0 ? Object.assign({}, c, { choices: ["off"].concat(c.choices) }) : c;
+    });
+  }
+  function optionControls(job, r) {
+    var controls = routeControls(job, r), svc = r && r.target === "service" ? serviceById(r.service_id) : null;
+    if (svc && svc.is_app) return '<p class="muted small" style="margin:0">Thinking depth and reply length for this job are ' + esc(svc.name) + "'s to set: it answers with its own settings.</p>";
+    if (!controls.length) return "";
+    var opts = r.options || {};
+    var fields = controls.map(function (c) {
+      var text = OPTION_TEXT[c.key] || [c.key.replace(/_/g, " "), ""], id = "opt-" + job + "-" + c.key, v = opts[c.key];
+      var attrs = ' id="' + id + '" data-route-opt="' + esc(c.key) + '" data-route-job="' + job + '"', input;
+      if (c.choices) {
+        input = '<select class="input"' + attrs + '><option value="">CODIE\'s default</option>' + c.choices.map(function (ch) {
+          return '<option value="' + esc(ch) + '"' + (v != null && String(v) === String(ch) ? " selected" : "") + ">" + esc(c.key === "reasoning_effort" && ch === "off" ? "off (no thinking; Open27 sets it)" : ch) + "</option>";
+        }).join("") + "</select>";
+      } else if (c.value_type === "boolean") {
+        input = '<select class="input"' + attrs + '><option value="">CODIE\'s default</option><option value="true"' + (v === true ? " selected" : "") +
+          '>On</option><option value="false"' + (v === false ? " selected" : "") + ">Off</option></select>";
+      } else {
+        input = '<input class="input mono" type="number" data-route-num="1"' + attrs + (c.min != null ? ' min="' + c.min + '"' : "") + (c.max != null ? ' max="' + c.max + '"' : "") +
+          ' step="' + (c.key === "max_output_tokens" ? 1 : "any") + '" value="' + esc(v == null ? "" : v) + '" placeholder="CODIE\'s default">';
+      }
+      return '<div class="field"><label for="' + id + '">' + esc(text[0]) + "</label>" + input + (text[1] ? '<small class="muted">' + esc(text[1]) + "</small>" : "") + "</div>";
+    }).join("");
+    return '<div class="route-opts stack"><h4 style="margin:0">Settings for this job</h4>' +
+      '<p class="muted small" style="margin:0">Only what this service type offers. Left on CODIE\'s default, nothing extra is sent.</p>' +
+      '<div class="grid-2">' + fields + "</div></div>";
+  }
+
+  // Set on CODIE (read back), sent to the model (seen in Open27's relay) and what came back, kept apart.
+  function describeOptions(o) {
+    var keys = Object.keys(o || {}).filter(function (k) { return o[k] != null && o[k] !== ""; });
+    return keys.map(function (k) { return ((OPTION_TEXT[k] || [k])[0]).toLowerCase() + " " + o[k]; }).join(", ");
+  }
+  function settingStatus(job) {
+    if (job !== "llm" && job !== "memory") return "";
+    var s = data.brain.status, route = s && s.routes ? s.routes.filter(function (x) { return x.capability === job; })[0] : null;
+    if (!route) return "";
+    var ev = route.evidence, steps = [];
+    var own = route.target === "conversation" ? (s.routes.filter(function (x) { return x.capability === "llm"; })[0] || {}) : route;
+    var ownOpts = Object.assign({}, own.options || {}), off = ownOpts.reasoning_effort === "off";
+    if (off) delete ownOpts.reasoning_effort;
+    steps.push(["Set on CODIE", own.target === "provider" ? (describeOptions(ownOpts) || "nothing extra (CODIE's defaults)") + ", read back from CODIE" +
+      (off ? "; thinking off is kept by Open27, which adds it to each request in the relay" : "") : "CODE27's own model, nothing to set"]);
+    if (own.target !== "provider") return statusList(steps);
+    if (!ev || !ev.observable) {
+      steps.push(["Sent to the model", "Open27 can't see this traffic: CODIE reaches the service directly, not through Open27."]);
+      return statusList(steps);
+    }
+    if (!ev.sent) {
+      steps.push(["Sent to the model", "Nothing seen yet. Talk to CODIE."]);
+      return statusList(steps);
+    }
+    var parts = [];
+    if (ev.sent.thinking_off) parts.push("thinking off (reasoning effort none, added by Open27" + (ev.sent.codie_reasoning_effort ? " in place of CODIE's " + ev.sent.codie_reasoning_effort : "") + ")");
+    else if (ev.sent.reasoning_effort) parts.push("thinking depth " + ev.sent.reasoning_effort);
+    if (ev.sent.think === false && !ev.sent.thinking_off) parts.push("thinking off");
+    if (ev.sent.max_tokens != null) parts.push("reply length limit " + ev.sent.max_tokens + (ev.sent.length_field ? " (" + ev.sent.length_field + ")" : ""));
+    else if (ev.sent.length_field === "none") parts.push("no reply length limit (the model writes until it's done)");
+    var sent = parts.join(", ");
+    steps.push(["Sent to the model", (sent || "no thinking or length settings") + ", seen in Open27's relay"]);
+    var rep = ev.reply;
+    if (!rep) steps.push(["What came back", "Not observed yet."]);
+    else {
+      var back = [];
+      if (job === "memory") back.push(rep.tool_calls ? "a memory update in the form CODIE asked for" : "no memory update in the form CODIE asked for");
+      back.push(rep.reasoning_chars ? "the model thought first (" + rep.reasoning_chars + " characters)" : "no thinking returned");
+      if (rep.finish_reason === "length") back.push("cut off at the length limit");
+      steps.push(["What came back", back.join(", ") + "."]);
+    }
+    return statusList(steps);
+  }
+  function statusList(steps) {
+    var pending = changedJobs().indexOf(data.brain.menu) >= 0;
+    return '<div class="ev-steps stack"><h4 style="margin:0">On CODIE now</h4>' + (pending ? '<p class="muted small" style="margin:0">Your changes aren\'t applied yet; this is the current setup.</p>' : "") +
+      "<ol>" + steps.map(function (st) { return "<li><b>" + esc(st[0]) + ".</b> " + esc(st[1]) + "</li>"; }).join("") + "</ol></div>";
+  }
   function serviceForm() {
     var f = data.brain.form, cat = data.brain.catalog || [];
     if (!f) return "";
-    var entry = catalogEntry(f.provider_id) || cat[0] || {};
+    var isApp = f.provider_id === APP_TYPE, entry = formEntry(f) || cat[0] || {};
     var local = !!entry.local_server, ip = data.brain.thisComputer || "192.168.x.x";
-    var editing = !!f.id, saved = editing ? serviceById(f.id) : null;
+    var editing = !!f.id, saved = editing ? serviceById(f.id) : null, what = isApp ? "your app" : "the server";
     if (!cat.length) return '<div class="notice warn"><span>Pair with CODIE first: the service types come from the device.</span></div>';
+    var types = (localEntry() ? '<option value="' + APP_TYPE + '"' + (isApp ? " selected" : "") + ">" + esc(APP_LABEL) + "</option>" : "") +
+      cat.map(function (c) { return '<option value="' + esc(c.id) + '"' + (!isApp && c.id === entry.id ? " selected" : "") + ">" + esc(c.local_server ? LOCAL_LABEL : c.name) + "</option>"; }).join("");
+    if (isApp && !f.manual && data.deviceId) return pairForm(f, types);
+    var keyLabel = isApp ? "Key from your app (optional)" : "API key " + (entry.key === "required" ? "" : "(optional)");
+    var keyHint = saved && saved.has_key ? "Saved key is kept unless you type a new one" : isApp ? "The key your app gives you, if it checks one" :
+      entry.key === "required" ? "Required for this service" : "Leave empty for most local servers";
     return '<div class="svc-form stack"><h3 style="margin:0">' + (editing ? "Edit " + esc(saved ? saved.name : "service") : "New service") + "</h3>" +
       '<div class="grid-2"><div class="field"><label for="bf-type">Type</label><select id="bf-type" class="input" data-bf="provider_id"' + (editing ? " disabled" : "") + ">" +
-      cat.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === entry.id ? " selected" : "") + ">" + esc(c.local_server ? LOCAL_LABEL : c.name) + "</option>"; }).join("") + "</select></div>" +
-      '<div class="field"><label for="bf-name">Name</label><input id="bf-name" class="input" data-bf="name" value="' + esc(f.name) + '" placeholder="' + esc(local ? "Ollama on my PC" : entry.name || "") + '"></div></div>' +
-      (local ? '<div class="field"><label for="bf-url">' + (f.relay ? "Address on this computer" : "Address") + '</label><input id="bf-url" class="input mono" data-bf="base_url" value="' + esc(f.base_url) + '" placeholder="Type an address, or use a button below"></div>' +
-        '<div class="row" style="gap:8px"><button class="btn ghost" type="button" data-act="b-ollama" style="min-height:32px;padding:0 12px">Ollama on this computer</button>' +
-        '<button class="btn ghost" type="button" data-act="b-lmstudio" style="min-height:32px;padding:0 12px">LM Studio on this computer</button></div>' +
-        reachNotice() +
-        '<label class="row check-row"><input type="checkbox" data-bf="relay"' + (f.relay ? " checked" : "") + "> Reach it through Open27 (for a server that only listens on this computer)</label>" +
+      types + "</select></div>" +
+      '<div class="field"><label for="bf-name">Name</label><input id="bf-name" class="input" data-bf="name" value="' + esc(f.name) + '" placeholder="' + esc(isApp ? "My app" : local ? "Ollama on my PC" : entry.name || "") + '"></div></div>' +
+      (local ? '<div class="field"><label for="bf-url">' + (isApp ? "Your app's address" : "Address") + (f.relay ? " on this computer" : "") + '</label><input id="bf-url" class="input mono" data-bf="base_url" value="' + esc(f.base_url) +
+          '" placeholder="' + (isApp ? "Where your app answers, ending in /v1" : "Type an address, or use a button below") + '"></div>' +
+        (isApp ? "" : '<div class="row" style="gap:8px"><button class="btn ghost" type="button" data-act="b-ollama" style="min-height:32px;padding:0 12px">Ollama on this computer</button>' +
+          '<button class="btn ghost" type="button" data-act="b-lmstudio" style="min-height:32px;padding:0 12px">LM Studio on this computer</button></div>' + reachNotice()) +
+        '<label class="row check-row"><input type="checkbox" data-bf="relay"' + (f.relay ? " checked" : "") + "> Reach it through Open27 (for " + (isApp ? "an app" : "a server") + " that only listens on this computer)</label>" +
         (f.relay
-          ? '<div class="notice"><span>CODIE connects to Open27 at this computer\'s address (<b class="mono">' + esc(ip) + "</b>), and Open27 passes its requests to the server. " +
-            "The server's own settings stay as they are, and only CODIE is let through. Open27 must keep running for this to work.</span></div>"
+          ? '<div class="notice"><span>CODIE connects to Open27 at this computer\'s address (<b class="mono">' + esc(ip) + "</b>), and Open27 passes its requests to " + what + ". " +
+            (isApp ? "" : "The server's own settings stay as they are, and ") + (isApp ? "Only" : "only") + " CODIE is let through. Open27 must keep running for this to work.</span></div>"
           : '<div class="notice"><span>Use this computer\'s network address (<b class="mono">' + esc(ip) + "</b>), not <span class=\"mono\">localhost</span>: to CODIE, localhost means itself. " +
-            "The server must listen on the network, or turn on “Reach it through Open27” above.</span></div>")
+            (isApp ? "Your app" : "The server") + " must listen on the network, or turn on “Reach it through Open27” above.</span></div>")
         : entry.editable_base_url ? '<div class="field"><label for="bf-url">Address (optional)</label><input id="bf-url" class="input mono" data-bf="base_url" value="' + esc(f.base_url) +
           '" placeholder="' + esc(entry.default_base_url || "") + '"></div><p class="muted small" style="margin:-6px 0 0">Leave empty to use ' + esc(entry.name) + "'s standard address.</p>" : "") +
-      '<div class="field"><label for="bf-key">API key ' + (entry.key === "required" ? "" : "(optional)") + '</label><input id="bf-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="' +
-      esc(saved && saved.has_key ? "Saved key is kept unless you type a new one" : entry.key === "required" ? "Required for this service" : "Leave empty for most local servers") + '"></div>' +
-      '<label class="row check-row"><input type="checkbox" data-bf="is_app"' + (f.is_app ? " checked" : "") + "> This is my own app (it answers in OpenAI's format)</label>" +
-      '<p class="muted small" style="margin:0">Saved on this computer. The key is sent to CODIE only while a job uses this service.</p>' +
+      '<div class="field"><label for="bf-key">' + keyLabel + '</label><input id="bf-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="' + esc(keyHint) + '"></div>' +
+      '<p class="muted small" style="margin:0">' + (isApp
+        ? "Saved on this computer. CODIE sends this key with every request to your app, so your app can turn away anything else. After saving, the app's card shows what your app needs from Open27."
+        : "Saved on this computer. The key is sent to CODIE only while a job uses this service.") + "</p>" +
       '<div class="row"><button class="btn primary" type="button" data-act="b-save"' + (data.busy ? " disabled" : "") + ">" + (editing ? "Save changes" : "Save service") + "</button>" +
-      '<button class="btn ghost" type="button" data-act="b-cancel">Cancel</button></div></div>';
+      '<button class="btn ghost" type="button" data-act="b-cancel">Cancel</button>' +
+      (isApp && data.deviceId ? '<button class="btn link" type="button" data-act="b-pair-mode">' + (editing ? "Pair again instead" : "Pair with your app instead") + "</button>" : "") +
+      "</div></div>";
+  }
+
+  // "Your own app": Open27 asks the app to pair, the app's user approves, the app issues the key (HOST_CONTRACT).
+  function pairForm(f, types) {
+    var b = data.brain, p = b.pair || {}, busy = data.busy ? " disabled" : "", saved = f.id ? serviceById(f.id) : null;
+    var app = esc(p.app_name || "your app");
+    var title = '<h3 style="margin:0">' + (saved ? "Pair again with " + esc(saved.name) : "New service") + "</h3>";
+    if (p.stage === "pending") {
+      return '<div class="svc-form stack">' + title +
+        '<p style="margin:0">Approve the request in <b>' + app + "</b>. Check that it shows this code:</p>" +
+        '<div class="pair-code mono" aria-label="Pairing code">' + esc(p.code.slice(0, 3) + " " + p.code.slice(3)) + "</div>" +
+        '<p class="muted small" style="margin:0">Waiting for ' + app + "… If the code in " + app + " is different, cancel here and deny it there.</p>" +
+        '<div class="row"><button class="btn ghost" type="button" data-act="b-pair-cancel">Cancel pairing</button></div></div>';
+    }
+    if (p.stage === "confirm") {
+      return '<div class="svc-form stack">' + title +
+        '<div class="notice"><span>' + app + " is already saved here as <b>" + esc(p.replaces_name) + "</b>. Pairing updates that service " +
+        "(its key and address) instead of adding another one.</span></div>" +
+        '<div class="row"><button class="btn primary" type="button" data-act="b-pair-go"' + busy + ">Pair and update</button>" +
+        '<button class="btn ghost" type="button" data-act="b-pair-back">Back</button></div></div>';
+    }
+    var outcome = { unsupported: "warn", denied: "warn", expired: "warn", failed: "error" }[p.stage];
+    var outcomeText = p.stage === "denied" ? "<b>" + app + " turned the pairing down.</b> " + esc(p.reason || "")
+      : p.stage === "expired" ? "<b>The pairing ran out of time.</b> " + esc(p.reason || "") + " Pair again when you're ready to approve it in " + app + "."
+      : p.stage === "unsupported" ? "<b>Couldn't pair.</b> " + esc(p.reason || "")
+      : "<b>Pairing didn't finish.</b> " + esc(p.reason || "");
+    return '<div class="svc-form stack">' + title +
+      (saved ? "" : '<div class="field"><label for="bf-type">Type</label><select id="bf-type" class="input" data-bf="provider_id">' + types + "</select></div>") +
+      '<div class="field"><label for="bf-pair">Your app\'s address on this computer</label><input id="bf-pair" class="input mono" data-bf="pair_address" value="' +
+        esc(f.pair_address || "") + '" placeholder="For example http://127.0.0.1:8000"></div>' +
+      '<p class="muted small" style="margin:0">Open27 asks your app to pair and shows a code. Your app shows the same code; approve it there. ' +
+        "Your app makes the key and Open27 saves it, so nothing is copied by hand. Works with apps on this computer that offer pairing.</p>" +
+      (outcome ? '<div class="notice ' + outcome + '"><span>' + outcomeText + "</span></div>" : "") +
+      '<div class="row"><button class="btn primary" type="button" data-act="b-pair"' + busy + ">" + (outcome ? "Pair again" : "Pair") + "</button>" +
+      '<button class="btn ghost" type="button" data-act="b-cancel">Cancel</button>' +
+      '<button class="btn link" type="button" data-act="b-manual">Set it up by hand instead</button></div></div>';
+  }
+
+  function originOf(url) {
+    var m = /^(https?:\/\/[^\/?#]+)/i.exec(url || "");
+    return m ? m[1] : "";
+  }
+
+  function pollAppPair(pid) {
+    var b = data.brain;
+    setTimeout(function () {
+      if (!b.pair || b.pair.id !== pid) return;
+      backend.appPairing(pid).then(function (st) {
+        if (!b.pair || b.pair.id !== pid) return;
+        if (st.state === "pending") { pollAppPair(pid); return; }
+        if (st.state === "saved") {
+          b.form = null; b.pair = null; delete b.tests[st.service_id]; delete b.models[st.service_id];
+          data.note = "Paired with " + (st.app_name || "your app") + (st.replaces ? "; its service was updated." : ".") + " Its key is saved; CODIE sends it with every request.";
+          refreshServices().then(function () { if (data.deviceId) return testService(st.service_id); }).catch(function () {});
+          return;
+        }
+        b.pair = { stage: st.state === "cancelled" ? "" : st.state, reason: st.reason, app_name: st.app_name }; render();
+      }, function () { pollAppPair(pid); });
+    }, 1000);
+  }
+
+  function cancelAppPair() {
+    var p = data.brain.pair;
+    if (p && p.id && p.stage === "pending") backend.cancelAppPairing(p.id).catch(function () {});
+    data.brain.pair = null;
+  }
+
+  function pairWithApp(address) {
+    var b = data.brain, name = (b.pair && b.pair.app_name) || "your app";
+    data.error = "";
+    run("Asking " + name + " to pair", backend.startAppPairing({ address: address, device_id: data.deviceId })).then(function (r) {
+      b.pair = { stage: "pending", id: r.pairing_id, code: r.code, app_name: r.app_name }; render();
+      pollAppPair(r.pairing_id);
+    }, function (e) { data.error = ""; b.pair = { stage: "failed", reason: e.message || String(e), app_name: name }; render(); });
   }
 
   // Result of checking a server on this computer (after "Ollama on this computer" / "LM Studio on this computer").
@@ -1018,6 +1439,16 @@
     var b = data.brain, s = b.status;
     if (!s) return "";
     var health = s.health || {}, items = [];
+    if (s.services_ignored) {
+      var why = s.services_ignored_reason;
+      items.push('<div class="notice error" role="alert"><span><b>' + (why === "cloud_backend"
+          ? "CODIE switched back to her cloud backend, so your services aren't being used.</b> Jobs still point at them, but she answers with CODE27's cloud. This was changed outside Open27, by CODIE herself or her own settings page."
+          : "CODIE's local brain isn't ready, so your services aren't being used.</b> " + (why === "AI_PROVIDER_CREDENTIAL_UNTESTED"
+            ? "She hasn't tested a service's key since it was last saved, and won't use it until her connection test passes."
+            : "CODIE reports: " + esc(why || "not ready") + ".")) + "</span></div>" +
+        '<div class="row"><button class="btn primary" type="button" data-act="b-backend-fix"' + deviceAttrs(data.busy || s.editable === false) +
+        ">Use my services again</button></div>");
+    }
     JOBS.forEach(function (j) {
       var h = health[j.id];
       if (!h || (h.state !== "unreachable" && h.state !== "error")) return;
@@ -1026,11 +1457,11 @@
         esc(h.state === "unreachable" ? who + " isn't answering." : who + " had a problem.") + "</b> " +
         (h.state === "unreachable" ? "CODIE can't do this job until it's back." : esc(h.detail || "")) + "</span></div>" +
         '<div class="row"><button class="btn ghost" type="button" data-act="b-fallback" data-job="' + j.id + '"' + (data.busy ? " disabled" : "") +
-        ">Switch " + esc(j.plain) + " to CODE27's cloud</button></div>");
+        ">" + (j.id === "memory" ? "Use the language model for memory" : "Switch " + esc(j.plain) + " to CODE27's cloud") + "</button></div>");
     });
     (s.fallbacks || []).slice(-3).forEach(function (f) {
       var j = JOB_BY_ID[f.job];
-      items.push('<div class="notice warn"><span><b>' + esc(j ? j.name : f.job) + " moved to CODE27's cloud at " + clock(f.at_ms) + "</b> because " +
+      items.push('<div class="notice warn"><span><b>' + esc(j ? j.name : f.job) + (f.to === "language" ? " moved to the language model at " : " moved to CODE27's cloud at ") + clock(f.at_ms) + "</b> because " +
         esc(f.service_name || "its service") + " stopped answering (automatic fallback is on).</span></div>");
     });
     if (s.handback && s.handback.reason === "app_timeout") {
@@ -1055,6 +1486,44 @@
       "> Start Open27 when I log in (in the background, no window)</label></div></div>";
   }
 
+  function copyText(text, done) {
+    return (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(function () {
+      data.note = done; render();
+    }, function () { data.note = "Copy didn't work here; select the text and copy it instead."; render(); });
+  }
+
+  // Same rule as open27.provider.relay.relayed_url: the app's address with host and port replaced by the relay's.
+  function relayedUrl(baseUrl, address) {
+    var m = /^([a-z][a-z0-9+.-]*):\/\/[^\/]*(\/.*)?$/i.exec(baseUrl || "");
+    return m ? m[1] + "://" + address + (m[2] || "").replace(/\/+$/, "") : "";
+  }
+
+  // Everything the host's own app needs to work with Open27, on its service card.
+  function appConnect(s) {
+    var masked = TOKEN ? TOKEN.slice(0, 7) + "…" + TOKEN.slice(-4) : (data.service.token_hint || "o27_…");
+    var reach = !s.relay ? s.base_url : s.relay_address ? relayedUrl(s.base_url, s.relay_address) : "";
+    var row = function (label, value, copy) {
+      return '<div class="field"><label>' + label + '</label><div class="row" style="flex-wrap:nowrap">' +
+        '<div class="input mono" style="display:flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + value + "</div>" +
+        (copy ? '<button class="btn ghost sm-btn" type="button" ' + copy + ">Copy</button>" : "") + "</div></div>";
+    };
+    var status = s.has_key
+      ? "<b>Key saved.</b> CODIE sends it with every request, so your app can turn away anything else."
+      : "<b>No key saved.</b> Your app can't tell CODIE's requests from anyone else's on your network. Pair again, or add the key with Edit.";
+    return '<div class="svc-connect stack"><p class="small" style="margin:0">' + status + "</p>" +
+      '<details class="svc-details" data-fold="' + esc(s.id) + '"' + (data.brain.folds && data.brain.folds[s.id] ? " open" : "") + '><summary class="small">What your app needs from Open27 (only when setting it up by hand)</summary><div class="stack">' +
+      '<p class="muted small" style="margin:0">Give these to your app. Keep the token private: anyone with it can control CODIE.</p>' +
+      '<div class="grid-2">' +
+      row("Open27's address (your app calls it)", esc(data.service.address || ""), 'data-act="copy-text" data-text="' + esc(data.service.address || "") + '"') +
+      row("Host token (your app sends it to Open27)", esc(masked), 'data-act="copy"') +
+      row("CODIE's device ID", data.deviceId ? esc(data.deviceId) : '<span class="muted">Pair with CODIE first</span>',
+        data.deviceId ? 'data-act="copy-text" data-text="' + esc(data.deviceId) + '"' : "") +
+      row("This service's ID (in Open27)", esc(s.id), 'data-act="copy-text" data-text="' + esc(s.id) + '"') +
+      "</div>" +
+      row("CODIE reaches your app at", reach ? esc(reach) : '<span class="muted">Shown once the relay starts (when you test this service or a job uses it)</span>',
+        reach ? 'data-act="copy-text" data-text="' + esc(reach) + '"' : "") + "</div></details></div>";
+  }
+
   function servicesPanel() {
     var b = data.brain;
     var rows = b.services.map(function (s) {
@@ -1064,15 +1533,15 @@
       return '<div class="svc-row"><div class="svc-main"><div class="row" style="gap:8px"><b>' + esc(s.name) + "</b>" +
         (s.is_app ? '<span class="tag accent">Your app</span>' : "") +
         (s.relay ? '<span class="tag accent">Via Open27</span>' : "") +
-        '<span class="tag' + (where === "local" ? " accent" : "") + '">' + (where === "local" ? "On your network" : "Outside service") + "</span>" +
-        (s.has_key ? '<span class="tag">Key saved</span>' : "") + "</div>" +
+        (s.is_app ? "" : '<span class="tag' + (where === "local" ? " accent" : "") + '">' + (where === "local" ? "On your network" : "Outside service") + "</span>") +        (s.has_key ? '<span class="tag">Key saved</span>' : "") + "</div>" +
         '<span class="muted small mono">' + esc(providerLabel(s.provider_id) + (s.base_url ? " · " + s.base_url : "") +
           (s.relay && s.relay_address ? " · CODIE uses " + s.relay_address : "")) + "</span>" +
         (t && !t.ok ? '<span class="small fail-text">' + esc(t.hint || t.error || "") + "</span>" : "") + "</div>" +
         '<div class="row svc-actions">' + test +
         (data.deviceId ? '<button class="btn ghost sm-btn" type="button" data-act="b-test" data-service="' + esc(s.id) + '"' + deviceAttrs() + ">Test</button>" : "") +
         '<button class="btn ghost sm-btn" type="button" data-act="b-edit" data-service="' + esc(s.id) + '">Edit</button>' +
-        '<button class="btn ghost sm-btn" type="button" data-act="b-delete" data-service="' + esc(s.id) + '">Delete</button></div></div>';
+        '<button class="btn ghost sm-btn" type="button" data-act="b-delete" data-service="' + esc(s.id) + '">Delete</button></div></div>' +
+        (s.is_app ? appConnect(s) : "");
     }).join("");
     return '<div class="panel"><div class="panel-body stack">' +
       '<div class="row" style="justify-content:space-between;align-items:flex-start"><div><h2 style="margin:0">Services</h2>' +
@@ -1089,14 +1558,24 @@
       var list = names.length === 1 ? names[0] : names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
       return " " + esc(list.charAt(0).toUpperCase() + list.slice(1)) + " " + (names.length === 1 ? one : many) + ".";
     }
-    var text = pv.level === "private" ? "<b>Private.</b> All four jobs run on your network."
-      : pv.level === "code27" ? "<b>CODE27 cloud.</b> All four jobs use CODE27's servers."
-      : "<b>Partly private.</b>" + group("local", "stays on your network", "stay on your network") +
+    var byApp = group("app", "goes to your app", "go to your app");
+    var text = pv.level === "private" ? "<b>Private.</b> Every job runs on your network."
+      : pv.level === "app" ? "<b>Nothing goes to CODE27's cloud.</b>" + byApp + group("local", "stays on your network", "stay on your network")
+      : pv.level === "code27" ? "<b>CODE27 cloud.</b> Every job uses CODE27's servers."
+      : "<b>Partly private.</b>" + group("local", "stays on your network", "stay on your network") + byApp +
         group("code27", "goes to CODE27's cloud", "go to CODE27's cloud") + group("outside", "goes to an outside service", "go to outside services");
+    var notes = [];
+    if (byApp) notes.push((data.brain.draftOrch || inCharge()) === "app"
+      ? "Your app orchestrates, so jobs it receives go into its own thinking, and your app decides whether they go further."
+      : "CODIE orchestrates, so your app handles the jobs it receives with its own services for those jobs, as if they were its own.");
+    if (pv.jobs.vlm !== "local" && pv.jobs.vlm !== "app") notes.push("Vision is the most sensitive job: it handles the pictures CODIE takes of you and the room during a conversation.");
+    if (pv.jobs.memory && pv.jobs.memory !== pv.jobs.llm && (pv.jobs.memory === "code27" || pv.jobs.memory === "outside"))
+      notes.push("Memory reads your conversations to write CODIE's summaries, memories and diary, so they leave your network even though the conversation itself doesn't.");
+    notes.push("CODIE's own background connections (sign-in, updates) aren't part of these jobs, and Open27 doesn't control them. Block CODIE at your router if you need that.");
     return '<div class="panel sm privacy ' + pv.level + '"><div class="panel-body stack">' +
       '<div class="row" style="justify-content:space-between"><h3 style="margin:0">Privacy</h3>' + (pending ? '<span class="tag">Not applied yet</span>' : "") + "</div>" +
       '<p style="margin:0">' + text + "</p>" +
-      '<p class="muted small" style="margin:0">Based on where each job is sent. CODIE\'s own background connections (sign-in, updates) haven\'t been measured yet.</p></div></div>';
+      notes.map(function (n) { return '<p class="muted small" style="margin:0">' + n + "</p>"; }).join("") + "</div></div>";
   }
 
   function chargePanel() {
@@ -1114,6 +1593,46 @@
       "</p></div></div>";
   }
 
+  // What the chosen orchestrator plus per-job routing means in practice. Warns, never blocks:
+  // your app can't control a job that isn't assigned to it.
+  var WHERE_TEXT = { code27: "CODE27's cloud", local: "your network", outside: "an outside service", app: "your app" };
+  function listJobs(jobs) {
+    var names = jobs.map(function (j) { return j.plain; });
+    return names.length <= 1 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+  }
+  function meaningPanel() {
+    var b = data.brain, draft = b.draft || {}, orch = b.draftOrch || inCharge();
+    var isApp = function (j) { var r = draft[j.id]; var s = r && r.target === "service" ? serviceById(r.service_id) : null; return !!(s && s.is_app); };
+    var appJobs = JOBS.filter(isApp), own = JOBS.filter(function (j) { return !isApp(j); });
+    var ownWhere = own.map(function (j) { return esc(j.plain) + " → " + WHERE_TEXT[jobWhere(draft[j.id], draft)]; }).join(", ");
+    var leaving = own.filter(function (j) { var w = jobWhere(draft[j.id], draft); return w === "code27" || w === "outside"; });
+    var parts = [];
+    if (orch === "codie") {
+      parts.push(appJobs.length
+        ? "<b>Your app does CODIE's " + esc(listJobs(appJobs)) + " for her</b>, using its own services for " + (appJobs.length === 1 ? "that job" : "those jobs") +
+          ". CODIE still runs her own conversation: hearing, taking turns and speaking."
+        : "<b>CODIE runs on her own.</b> None of her jobs go through your app. Your app can still message her or use her hardware.");
+      if (appJobs.length && own.length) parts.push("CODIE handles the rest herself: " + ownWhere + ".");
+    } else {
+      parts.push("<b>Your app drives CODIE's body:</b> when she listens, what she says and how she moves. Her own greetings and reactions are off.");
+      if (appJobs.length) parts.push("CODIE's " + esc(listJobs(appJobs)) + " " + (appJobs.length === 1 ? "goes" : "go") +
+        " into your app's own thinking, and your app decides whether " + (appJobs.length === 1 ? "it goes" : "they go") + " further.");
+    }
+    var warn = "";
+    if (orch === "app" && leaving.length) {
+      warn = '<div class="notice warn"><span>' + (leaving.length === JOBS.length && leaving.every(function (j) { return jobWhere(draft[j.id], draft) === "code27"; })
+        ? "<b>Your app's hands are tied for anything CODIE does herself.</b> Every job still goes to CODE27's cloud. "
+        : "<b>Your app doesn't control everything here.</b> ") +
+        "CODIE has no switch for her own listening, so she can still answer when spoken to directly, and that uses " + ownWhere + ". " +
+        "Your app can't control a job that isn't assigned to it: route " + esc(listJobs(leaving)) + " to your app or your own services to change that.</span></div>";
+    } else if (orch === "codie" && appJobs.length && leaving.length) {
+      warn = '<div class="notice"><span>' + esc(listJobs(leaving)).replace(/^./, function (c) { return c.toUpperCase(); }) +
+        " still " + (leaving.length === 1 ? "goes" : "go") + " outside your network without passing through your app.</span></div>";
+    }
+    return '<div class="panel sm"><div class="panel-body stack"><h3 style="margin:0">What this setup means</h3>' +
+      parts.map(function (p) { return '<p style="margin:0">' + p + "</p>"; }).join("") + warn + "</div></div>";
+  }
+
   function tokenPanel() {
     var masked = TOKEN ? TOKEN.slice(0, 7) + "…" + TOKEN.slice(-4) : (data.service.token_hint || "o27_…");
     return '<div class="panel"><div class="panel-body stack">' +
@@ -1127,7 +1646,7 @@
 
   function brainView() {
     var b = data.brain;
-    var lede = "CODIE has four AI jobs. Out of the box all four run in CODE27's cloud. Add the services you want, then click a job to choose where it runs.";
+    var lede = "CODIE has five AI jobs. Out of the box they run in CODE27's cloud, and Memory uses the same model as Language. Add the services you want, then click a job to choose where it runs.";
     if (!b.loaded) return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + nav("Continue", true);
     var changes = changedJobs(), pv = privacyOf(b.draft), s = b.status || {};
     var answer = b.worked === true ? '<span class="result ok">Confirmed</span>' : b.worked === false ? '<span class="result fail">Noted: didn\'t work</span>' :
@@ -1135,20 +1654,43 @@
       '<button class="btn ghost" type="button" data-act="b-yes" style="min-height:30px;padding:0 10px">Yes</button>' +
       '<button class="btn ghost" type="button" data-act="b-no" style="min-height:30px;padding:0 10px">No</button></span>';
     var actions = '<div class="row">' +
-      '<button class="btn primary" type="button" data-act="b-apply"' + deviceAttrs((!changes.length && !(b.draftOrch && b.draftOrch !== inCharge())) || data.busy || !data.deviceId) + ">Apply to CODIE</button>" +
+      '<button class="btn primary" type="button" data-act="b-apply"' + deviceAttrs(data.busy || !data.deviceId || s.editable === false) +
+        (changes.length || (b.draftOrch && b.draftOrch !== inCharge()) ? ">Apply to CODIE</button>"
+          : ' title="Send this whole setup to CODIE again, even though it looks applied">Re-apply to CODIE</button>') +
       '<button class="btn ghost" type="button" data-act="b-test-all"' + deviceAttrs(data.busy || !data.deviceId) + ">Test services</button>" +
       (s.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + deviceAttrs(data.busy) + ">Put everything back</button>" : "") +
       (changes.length ? '<span class="tag">' + changes.length + " change" + (changes.length > 1 ? "s" : "") + " not applied</span>" : "") + "</div>" +
       (s.applied && !changes.length ? '<p style="margin:0">Say something to CODIE. ' + answer + "</p>" : "") +
       (s.applied ? '<p class="muted small" style="margin:0">Open27 saved CODIE\'s original settings before the first change. “Put everything back” restores them exactly.</p>' : "");
-    return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + servicesPanel() +
+    var mode = s.editable === false
+      ? '<div class="notice warn" role="status"><span><b>CODIE is in ' + esc(s.architecture_name || s.architecture) + " mode.</b> Open27 changes where jobs run only in the Speech Pipeline mode, " +
+        "so this page shows CODIE's setup without changing it. To use Open27's routing, switch the conversation mode back to Speech Pipeline on CODIE's own Lab page.</span></div>"
+      : s.architecture_name ? '<p class="muted small" style="margin:0">Conversation mode: ' + esc(s.architecture_name) + " (set on CODIE).</p>" : "";
+    return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + servicesPanel() + mode +
       '<div class="panel diagram-panel"><div class="panel-body"><div class="diagram-scroll">' + diagramSvg() + "</div>" +
       '<div class="legend"><span><i class="lg code27"></i>CODE27 cloud</span><span><i class="lg local"></i>On your network</span><span><i class="lg outside"></i>Outside service</span>' +
       '<span><i class="lg app"></i>Your app</span><span class="muted">Click a job to choose where it runs</span></div></div></div>' +
       routeMenu() +
-      '<div class="grid-2">' + chargePanel() + privacyPanel(pv, changes.length > 0) + "</div>" +
-      (inCharge() === "app" ? tokenPanel() : "") +
+      '<div class="grid-2">' + chargePanel() + privacyPanel(pv, changes.length > 0) + "</div>" + meaningPanel() + promptPanel() +
+      (inCharge() === "app" && !b.services.some(function (s) { return s.is_app; }) ? tokenPanel() : "") +  // an app service's card shows it otherwise
       actions + configPanel() + healthPanel(true) + keepRunningPanel() + nav("Continue");
+  }
+
+  // CR18: what CODIE adds to each request, read-only (persona and prompts are CODIE's or the host app's to change).
+  function promptPanel() {
+    var p = data.brain.prompt;
+    if (!p) return "";
+    var names = Object.keys(p.sections || {}).filter(function (k) { return k !== "system_prompt"; });
+    var on = names.filter(function (k) { return p.sections[k]; }), off = names.filter(function (k) { return !p.sections[k]; });
+    function list(keys) { return keys.map(function (k) { return k.replace(/_/g, " "); }).join(", "); }
+    return '<div class="panel sm"><div class="panel-body"><details class="prompt-details"><summary><b>What CODIE adds to each request</b> <span class="muted small">read-only</span></summary>' +
+      '<div class="stack" style="margin-top:12px"><div><b>Global system prompt</b> ' + (p.system_prompt
+        ? '<pre class="prompt-text mono">' + esc(p.system_prompt) + "</pre>" : '<span class="muted">empty</span>') +
+      '<p class="muted small" style="margin:4px 0 0">CODIE adds this to every request to a model other than CODE27\'s own, your services included' +
+      (p.sections && p.sections.system_prompt === false && p.system_prompt ? ", but it's switched off in her prompt settings" : "") + ".</p></div>" +
+      "<div><b>What she builds into each request</b><p style=\"margin:4px 0 0\">" + esc(list(on) || "nothing") + "</p>" +
+      (off.length ? '<p class="muted small" style="margin:4px 0 0">Switched off: ' + esc(list(off)) + "</p>" : "") + "</div>" +
+      '<p class="muted small" style="margin:0">Change these on CODIE\'s own Lab page. Open27 only shows them.</p></div></details></div></div>';
   }
 
   // Saved configurations: named routing setups kept by Open27 (service, model and voice per job, plus the orchestrator).
@@ -1157,7 +1699,7 @@
       var r = c.routes[row.id];
       if (!r) return null;
       var s = r.target === "service" ? serviceById(r.service_id) : null;
-      return row.short + ": " + (r.target === "cloud" ? "CODE27" : s ? s.name : "deleted service");
+      return row.short + ": " + (r.target === "cloud" ? "CODE27" : r.target === "language" ? "same as Language" : s ? s.name : "deleted service");
     }).filter(Boolean).join(" · ");
   }
   function configPanel() {
@@ -1188,6 +1730,7 @@
     return run("Reading CODIE's AI settings", Promise.all(reads)).then(function (r) {
       b.services = r[0].services || []; b.catalog = r[1].providers || []; b.thisComputer = r[1].this_computer;
       b.status = r[2]; b.draft = routesFromStatus(r[2]); b.loaded = true;
+      if (data.deviceId) backend.promptSettings(data.deviceId).then(function (p) { b.prompt = p; render(); }, function () {});
       backend.autostart().then(function (a) { b.autostart = !!a.enabled; render(); }, function () {});
       refreshConfigs();
       if (r[2] && r[2].in_charge) state.mode = r[2].in_charge === "app" ? "body" : "provider";
@@ -1217,12 +1760,29 @@
     if (a === "b-new") {
       var first = (b.catalog || []).filter(function (c) { return c.local_server; })[0] || (b.catalog || [])[0];
       b.form = { id: null, provider_id: first ? first.id : "custom_openai_compatible", name: "", base_url: "", is_app: false, relay: false };
+      cancelAppPair();
       b.reach = null; data.error = ""; render();
     } else if (a === "b-edit") {
       var s = serviceById(id);
-      b.form = { id: s.id, provider_id: s.provider_id, name: s.name, base_url: s.base_url || "", is_app: !!s.is_app, relay: !!s.relay };
+      b.form = { id: s.id, provider_id: s.is_app ? APP_TYPE : s.provider_id, name: s.name, base_url: s.base_url || "", is_app: !!s.is_app, relay: !!s.relay, manual: true };
+      cancelAppPair();
       b.reach = null; data.error = ""; render();
-    } else if (a === "b-cancel") { b.form = null; b.reach = null; data.error = ""; render(); }
+    } else if (a === "b-cancel") { cancelAppPair(); b.form = null; b.reach = null; data.error = ""; render(); }
+    else if (a === "b-pair") {
+      var address = (b.form.pair_address || "").trim();
+      if (!address) { data.error = "Enter the address where your app answers on this computer."; render(); return; }
+      b.pair = null; data.error = "";
+      run("Asking your app about pairing", backend.appPairingCheck({ address: address })).then(function (r) {
+        if (!r.supported) { b.pair = { stage: "unsupported", reason: r.reason }; render(); return; }
+        if (r.replaces && r.replaces !== b.form.id) { b.pair = { stage: "confirm", app_name: r.app_name, replaces_name: r.replaces_name }; render(); return; }
+        b.pair = { stage: "", app_name: r.app_name };
+        pairWithApp(address);
+      }, function () {});
+    } else if (a === "b-pair-go") { pairWithApp((b.form.pair_address || "").trim()); }
+    else if (a === "b-pair-back") { b.pair = null; render(); }
+    else if (a === "b-pair-cancel") { cancelAppPair(); render(); }
+    else if (a === "b-manual") { cancelAppPair(); b.form.manual = true; data.error = ""; render(); }
+    else if (a === "b-pair-mode") { b.form.manual = false; b.form.pair_address = b.form.pair_address || originOf(b.form.base_url); b.pair = null; data.error = ""; render(); }
     else if (a === "b-ollama" || a === "b-lmstudio") {
       var port = a === "b-ollama" ? 11434 : 1234, label = a === "b-ollama" ? "Ollama" : "LM Studio";
       b.form.base_url = b.form.relay ? "http://127.0.0.1:" + port + "/v1" : "http://" + (b.thisComputer || "192.168.x.x") + ":" + port + "/v1";
@@ -1245,7 +1805,7 @@
       JOBS.forEach(function (j) {
         var r = b.draft[j.id];
         if (!r || r.target === "other") return;
-        cfgRoutes[j.id] = r.target === "cloud" ? { target: "cloud" } : { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "" };
+        cfgRoutes[j.id] = routeBody(r);
       });
       run("Saving “" + cfgName + "”", backend.saveConfiguration({ name: cfgName, routes: cfgRoutes, orchestrator: b.draftOrch || inCharge() })).then(function () {
         data.note = "Saved “" + cfgName + "”."; return refreshConfigs();
@@ -1257,7 +1817,7 @@
       Object.keys(cfg.routes).forEach(function (jid) {
         var r = cfg.routes[jid];
         if (r.target === "service" && !serviceById(r.service_id)) { skipped.push(JOB_BY_ID[jid].plain); return; }
-        b.draft[jid] = r.target === "cloud" ? { target: "cloud" } : { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "" };
+        b.draft[jid] = r.target === "service" ? { target: "service", service_id: r.service_id, model: r.model || "", voice: r.voice || "", options: cleanOptions(r.options) } : { target: r.target };
       });
       b.draftOrch = cfg.orchestrator !== inCharge() ? cfg.orchestrator : null;
       b.menu = null;
@@ -1268,9 +1828,13 @@
       run("Deleting the configuration", backend.deleteConfiguration(el.dataset.cfg)).then(refreshConfigs, function () {});
     } else if (a === "b-fallback") {
       var job = el.dataset.job, jobRoutes = {};
-      jobRoutes[job] = { target: "cloud" };
-      run("Moving " + JOB_BY_ID[job].plain + " to CODE27's cloud", backend.applyRouting(data.deviceId, { routes: jobRoutes })).then(function (st) {
-        b.status = st; b.draft[job] = { target: "cloud" }; render();
+      jobRoutes[job] = job === "memory" ? { target: "language" } : { target: "cloud" };
+      run("Moving " + JOB_BY_ID[job].plain + (job === "memory" ? " to the language model" : " to CODE27's cloud"), backend.applyRouting(data.deviceId, { routes: jobRoutes })).then(function (st) {
+        b.status = st; b.draft[job] = jobRoutes[job]; render();
+      }, function () {});
+    } else if (a === "b-backend-fix") {
+      run("Switching CODIE back to her local backend", backend.applyRouting(data.deviceId, { routes: {} })).then(function (st) {
+        b.status = st; render();
       }, function () {});
     } else if (a === "b-auto-fallback") {
       var auto = !!el.checked;
@@ -1283,16 +1847,17 @@
         b.autostart = !!r.enabled; render();
       }, function () { render(); });
     } else if (a === "b-save") {
-      var f = b.form, entry = catalogEntry(f.provider_id) || {}, keyField = $("#bf-key"), key = keyField ? keyField.value.trim() : "";
+      var f = b.form, isApp = f.provider_id === APP_TYPE, entry = formEntry(f) || {}, keyField = $("#bf-key"), key = keyField ? keyField.value.trim() : "";
       var name = f.name.trim() || (entry.local_server ? "" : entry.name || "");
       if (!name) { data.error = "Give the service a name."; render(); return; }
-      if (entry.local_server && !f.base_url.trim()) { data.error = "Enter the server's address, or click “Ollama on this computer” to fill it in."; render(); return; }
+      if (entry.local_server && !f.base_url.trim()) {
+        data.error = isApp ? "Enter the address where your app answers." : "Enter the server's address, or click “Ollama on this computer” to fill it in."; render(); return;
+      }
       var existing = f.id ? serviceById(f.id) : null;
       if (entry.key === "required" && !key && !(existing && existing.has_key)) { data.error = "This service needs an API key."; render(); return; }
-      var body = { name: name, base_url: entry.editable_base_url ? f.base_url.trim() : "", is_app: f.is_app, relay: !!(entry.local_server && f.relay) };
-      if (key) body.api_key = key;
+      var body = { name: name, base_url: entry.editable_base_url ? f.base_url.trim() : "", is_app: isApp, relay: !!(entry.local_server && f.relay) };      if (key) body.api_key = key;
       if (keyField) keyField.value = "";
-      var save = f.id ? backend.updateService(f.id, body) : backend.createService(Object.assign({ provider_id: f.provider_id }, body));
+      var save = f.id ? backend.updateService(f.id, body) : backend.createService(Object.assign({ provider_id: isApp ? entry.id : f.provider_id }, body));
       run(f.id ? "Saving " + name : "Adding " + name, save).then(function (saved) {
         b.form = null; b.reach = null; delete b.tests[saved.id]; delete b.models[saved.id];
         return refreshServices().then(function () { if (data.deviceId) return testService(saved.id); });
@@ -1310,24 +1875,25 @@
       ids.reduce(function (p, sid) { return p.then(function () { return testService(sid); }); }, Promise.resolve()).catch(function () {});
     } else if (a === "b-menu-close") { b.menu = null; render(); }
     else if (a === "b-apply") {
-      var routes = {}, missing = [];
-      changedJobs().forEach(function (jid) {
+      var routes = {}, missing = [], pendingJobs = changedJobs(), reassert = !pendingJobs.length && !(b.draftOrch && b.draftOrch !== inCharge());
+      (reassert ? JOBS.map(function (j) { return j.id; }) : pendingJobs).forEach(function (jid) {
         var r = b.draft[jid];
         if (r.target === "other") return;
         if (r.target === "service" && !r.model) missing.push(JOB_BY_ID[jid].plain);
-        routes[jid] = r.target === "cloud" ? { target: "cloud" } : { target: "service", service_id: r.service_id, model: r.model, voice: r.voice || "" };
+        routes[jid] = routeBody(r);
       });
       if (missing.length) { data.error = "Choose a model for " + missing.join(" and ") + "."; render(); return; }
-      var orch = b.draftOrch && b.draftOrch !== inCharge() ? b.draftOrch : null;
+      var orch = reassert ? inCharge() : b.draftOrch && b.draftOrch !== inCharge() ? b.draftOrch : null;  // re-apply re-sends who's in charge too
       var step = Object.keys(routes).length ? backend.applyRouting(data.deviceId, { routes: routes }) : backend.routing(data.deviceId);
-      run("Applying to CODIE", step.then(function (st) {
+      run(reassert ? "Sending the whole setup to CODIE again" : "Applying to CODIE", step.then(function (st) {
         return orch ? backend.setInCharge(data.deviceId, orch).then(function (r) { state.mode = r.mode || (orch === "app" ? "body" : "provider"); return st; }) : st;
       })).then(function (st) {
         b.status = st; b.draft = routesFromStatus(st); b.draftOrch = null; b.menu = null; b.worked = null; render();
       }, function () {});
     } else if (a === "b-restore") {
       run("Putting CODIE's original settings back", backend.provRestore(data.deviceId)).then(function (st) {
-        b.status = st; b.draft = routesFromStatus(st); b.menu = null; b.worked = null;
+        b.status = st; b.draft = routesFromStatus(st); b.menu = null; b.worked = null; b.draftOrch = null;
+        if (st.in_charge) state.mode = st.in_charge === "app" ? "body" : "provider";
         data.note = "CODIE's original AI settings are back."; render();
       }, function () {});
     } else if (a === "b-charge") {
@@ -1350,27 +1916,46 @@
     var t = e.target, b = data.brain, ds = t.dataset || {};
     if (ds.bf && b.form) {
       b.form[ds.bf] = t.type === "checkbox" ? t.checked : t.value;
-      if (ds.bf === "provider_id" && e.type === "change") { b.form.base_url = ""; b.form.relay = false; b.reach = null; data.error = ""; render(); }
-      if (ds.bf === "relay" && e.type === "change") { b.reach = null; render(); }
-      return true;
+      if (ds.bf === "provider_id" && e.type === "change") { cancelAppPair(); b.form.base_url = ""; b.form.relay = false; b.reach = null; data.error = ""; render(); }
+      if (ds.bf === "relay" && e.type === "change") { b.reach = null; render(); }      return true;
     }
     if (ds.route && e.type === "change") {
       var job = ds.route, prev = b.draft[job] || {};
-      if (t.value === "cloud") b.draft[job] = { target: "cloud" };
+      if (t.value === "cloud" || t.value === "language") b.draft[job] = { target: t.value };
       else {
-        var models = b.models[t.value] || [];
-        b.draft[job] = { target: "service", service_id: t.value, model: prev.service_id === t.value ? prev.model : (models[0] || ""), voice: prev.service_id === t.value ? prev.voice : "" };
+        var models = b.models[t.value] || [], picked = serviceById(t.value) || {}, same = prev.service_id === t.value;
+        b.draft[job] = { target: "service", service_id: t.value, model: same ? prev.model : (models[0] || ""), voice: same ? prev.voice : "", options: same ? prev.options || {} : {} };
+        if (picked.is_app && !b.models[t.value]) { (b.modelState || (b.modelState = {}))[t.value] = undefined; loadModels([t.value]); }
       }
       render();
       return true;
     }
-    if (ds.routeModel) { b.draft[ds.routeModel].model = t.value.trim(); if (e.type === "change") render(); return true; }
+    if (ds.routeModelFor) {  // a model chosen on a row also picks that row
+      var rj = ds.routeJob, cur = b.draft[rj] || {};
+      var keep = cur.service_id === ds.routeModelFor;
+      b.draft[rj] = { target: "service", service_id: ds.routeModelFor, model: t.value.trim(), voice: keep ? cur.voice : "", options: keep ? cur.options || {} : {} };
+      if (e.type === "change") render();
+      return true;
+    }
+    if (ds.routeOpt) {  // a job setting (thinking depth, reply length, speed)
+      var oj = ds.routeJob, rt = b.draft[oj];
+      if (!rt || rt.target !== "service") return true;
+      var opts = Object.assign({}, rt.options || {}), val = t.value.trim();
+      if (val === "") delete opts[ds.routeOpt];
+      else if (ds.routeNum) { if (isNaN(Number(val))) return true; opts[ds.routeOpt] = Number(val); }
+      else if (val === "true" || val === "false") opts[ds.routeOpt] = val === "true";
+      else opts[ds.routeOpt] = val;
+      rt.options = opts;
+      if (e.type === "change") render();
+      return true;
+    }
     if (ds.routeVoice) { b.draft.tts.voice = t.value.trim(); if (e.type === "change") render(); return true; }
     return false;
   }
 
   function openJobMenu(job) {
     data.brain.menu = data.brain.menu === job ? null : job; render();
+    if (data.brain.menu) loadModels(data.brain.services.filter(function (s) { return !s.is_app && supports(s, job); }).map(function (s) { return s.id; }));
     var menu = $(".route-menu");
     if (menu && menu.scrollIntoView) menu.scrollIntoView({ block: "nearest", behavior: reduceMotionPref() ? "auto" : "smooth" });
   }
@@ -1385,10 +1970,11 @@
     var lede = inCharge() === "app"
       ? "<b>Your app orchestrates.</b> Your application can now use CODIE as its body."
       : "<b>CODIE orchestrates</b>, using the services you chose for each job.";
-    if (pv) lede += " " + (pv.level === "private" ? "All four AI jobs run on your network." : pv.level === "code27" ? "All four AI jobs use CODE27's cloud." : "Some AI jobs leave your network.");
+    if (pv) lede += " " + (pv.level === "private" ? "Every AI job runs on your network." : pv.level === "code27" ? "Every AI job uses CODE27's cloud." : "Some AI jobs leave your network.");
     var brainPanel = ps
       ? '<div class="panel sm"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h3 style="margin:0">Where CODIE\'s AI jobs run</h3>' +
-        (pv ? '<span class="tag' + (pv.level === "private" ? " accent" : "") + '">' + (pv.level === "private" ? "Private" : pv.level === "code27" ? "CODE27 cloud" : "Partly private") + "</span>" : "") + "</div>" +
+        (pv ? '<span class="tag' + (pv.level === "private" || pv.level === "app" ? " accent" : "") + '">' +
+          (pv.level === "private" ? "Private" : pv.level === "app" ? "Your network and your app" : pv.level === "code27" ? "CODE27 cloud" : "Partly private") + "</span>" : "") + "</div>" +
         '<ul class="job-list">' + brainSummaryText(ps).map(function (line) { return "<li>" + esc(line) + "</li>"; }).join("") + "</ul>" +
         '<div class="row"><button class="btn ghost" type="button" data-act="b-goto"' + deviceAttrs() + ">Change</button>" +
         (ps.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + deviceAttrs() + ">Put everything back</button>" : "") + "</div></div></div>" : "";
@@ -1423,7 +2009,17 @@
     $(".txt", pill).textContent = offline() ? name + " offline" : paired ? name + " online" : data.selected ? "Not paired" : "No device";
     var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#code") ? Array.prototype.indexOf.call($("#code").children, document.activeElement) : -1;
     var codes = $("#code") ? Array.prototype.map.call($("#code").children, function (i) { return i.value; }) : null;
+    var previousComms = $("#comms-rows");
+    if (previousComms) {
+      data.comms.openIds = Array.prototype.map.call(previousComms.querySelectorAll("details[open]"), function (e) { return e.dataset.commsId; });
+      data.comms.scrollTop = previousComms.scrollTop;
+    }
     view.innerHTML = '<div class="stack">' + (state.diag ? diagView() : state.dashboard ? dashboard() : VIEWS[STEPS[state.step].key]()) + "</div>";
+    var nextComms = $("#comms-rows");
+    if (nextComms) {
+      nextComms.querySelectorAll("details").forEach(function (e) { e.open = data.comms.openIds.indexOf(e.dataset.commsId) >= 0; });
+      nextComms.scrollTop = data.comms.scrollTop;
+    }
     if ($("#code")) {
       var inputs = $("#code").children;
       if (codes) Array.prototype.forEach.call(inputs, function (input, i) { input.value = codes[i] || ""; });
@@ -1519,6 +2115,18 @@
 
   document.addEventListener("click", function (e) {
     var t = e.target;
+    var diagnostic = t.closest("[data-diagnostic]");
+    if (diagnostic) {
+      if (!data.deviceId) return;
+      state.diagSection = diagnostic.dataset.diagnostic;
+      data.comms.tab = diagnostic.dataset.diagnostic === "comms" ? "comms" : "errors";
+      state.dashboard = true;
+      openDiag(false);
+      if (data.comms.tab === "comms" && !data.comms.paused) pollComms(false);
+      var heading = $("#view h1");
+      if (heading) { heading.tabIndex = -1; heading.focus(); }
+      return;
+    }
     var stepBtn = t.closest("[data-step]");
     if (stepBtn) { enter(+stepBtn.dataset.step); return; }
     var pick = t.closest("[data-select]");
@@ -1553,6 +2161,21 @@
     var a = act.dataset.act;
     if (a === "b-goto") { enter(STEP_INDEX.brain); return; }
     if (a === "diag-open") { openDiag(); return; }
+    if (a === "diag-errors" || a === "diag-comms") {
+      data.comms.tab = a === "diag-comms" ? "comms" : "errors";
+      if (state.diagSection !== "tests") state.diagSection = data.comms.tab;
+      render(); if (data.comms.tab === "comms" && !data.comms.paused) pollComms(false); return;
+    }
+    if (a === "comms-pause") { data.comms.paused = !data.comms.paused; render(); if (!data.comms.paused) pollComms(true); return; }
+    if (a === "comms-clear" || a === "comms-collect") {
+      var action = !LIVE ? wait(0, { enabled: !data.comms.enabled }) :
+        a === "comms-clear" ? api("DELETE", "/v1/comms") : api("PUT", "/v1/comms", { enabled: !data.comms.enabled });
+      action.then(function (r) {
+        if (a === "comms-clear") { data.comms.entries = []; data.comms.lastId = 0; }
+        if (r.enabled !== undefined) data.comms.enabled = r.enabled;
+        render(); pollComms(true);
+      }, function (err) { data.error = err.message; render(); }); return;
+    }
     if (a === "diag-close") { state.diag = false; data.error = ""; render(); window.scrollTo(0, 0); return; }
     if (a === "auto-run") { runAutoChecks(); return; }
     if (a.indexOf("b-") === 0) { brainAction(a, act); return; }
@@ -1582,6 +2205,8 @@
       (navigator.clipboard ? navigator.clipboard.writeText(TOKEN || "o27_sample_token") : Promise.reject()).then(function () {
         data.note = "Token copied."; render();
       }, function () { data.note = "Copy didn't work here; run `open27 token` in a terminal instead."; render(); });
+    } else if (a === "copy-text") {
+      copyText(act.dataset.text || "", "Copied.");
     } else if (a === "restart") {
       // Run setup again: the service forgets that setup finished, so the next start opens the wizard too.
       if (data.deviceId) backend.setSetup(data.deviceId, false).catch(function () {});
@@ -1631,6 +2256,13 @@
   }
 
   document.addEventListener("change", brainField);
+  // A service card's fold stays as the user left it when the page redraws ("toggle" doesn't bubble).
+  document.addEventListener("toggle", function (e) {
+    var fold = e.target && e.target.dataset ? e.target.dataset.fold : null;
+    if (!fold) return;
+    data.brain.folds = data.brain.folds || {};
+    data.brain.folds[fold] = e.target.open;
+  }, true);
 
   document.addEventListener("input", function (e) {
     if (brainField(e)) return;

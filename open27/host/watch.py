@@ -39,7 +39,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger("open27.watch")
 FAILURES_TO_ALERT = 2
-JOB_NAMES = {"llm": "Language", "asr": "Speech recognition", "tts": "CODIE's voice", "vlm": "Vision"}
+JOB_NAMES = {"llm": "Language", "asr": "Speech recognition", "tts": "CODIE's voice", "vlm": "Vision", "memory": "Memory"}
 
 
 class RouteWatcher:
@@ -53,6 +53,7 @@ class RouteWatcher:
         self.fallbacks: dict[str, list[dict[str, Any]]] = {}     # device -> jobs moved to the cloud automatically
         self._seen_error: dict[str, tuple[Any, ...] | None] = {}  # device -> CODIE's error record at the last check
         self._logged_error: dict[str, tuple[Any, ...]] = {}       # device -> the error record last put in the log
+        self._ignored: dict[str, bool] = {}                        # device -> services ignored (cloud backend) at the last check
 
     def snapshot(self, device_id: str) -> dict[str, dict[str, Any]]:
         return {job: dict(h) for job, h in self.health.get(device_id, {}).items()}
@@ -118,6 +119,7 @@ class RouteWatcher:
                 self._publish(device_id, job, entry)
             if state == "unreachable" and self.svc.settings.auto_fallback:
                 await self._fall_back(device_id, job, entry)
+        self._note_backend(device_id, status)
         for job in list(current):
             if job not in watched:  # moved back to the cloud: nothing to watch
                 current.pop(job)
@@ -125,16 +127,34 @@ class RouteWatcher:
                 self._checked_at.pop((device_id, job), None)
         return self.snapshot(device_id)
 
+    def _note_backend(self, device_id: str, status: dict[str, Any]) -> None:
+        """Log when CODIE's backend stops (or starts again) using the services jobs are routed to."""
+        ignored = bool(status.get("services_ignored"))
+        if self._ignored.get(device_id, False) == ignored:
+            self._ignored[device_id] = ignored
+            return
+        self._ignored[device_id] = ignored
+        jobs = [r["capability"] for r in status.get("routes", []) if r.get("target") == "provider"]
+        self.svc.publish({"source": "open27", "topic": "provider.backend", "device_id": device_id,
+                          "data": {"backend": status.get("backend"), "services_ignored": ignored, "jobs": jobs,
+                                   "reason": status.get("services_ignored_reason") if ignored else None},
+                          "at_ms": int(self.clock() * 1000)})
+
     def _publish(self, device_id: str, job: str, entry: dict[str, Any], **extra: Any) -> None:
         self.svc.publish({"source": "open27", "topic": "route.health", "device_id": device_id,
                           "data": {"job": job, **entry, **extra}, "at_ms": int(self.clock() * 1000)})
 
     async def _fall_back(self, device_id: str, job: str, entry: dict[str, Any]) -> None:
-        """Only when the user turned automatic fallback on."""
+        """Only when the user turned automatic fallback on.
+
+        Memory falls back to "same as Language" rather than CODE27's cloud: its contents (summaries, memories,
+        diary) then go wherever the owner already chose for conversation.
+        """
         device = self.svc.device(device_id)
-        status = await device.provider.apply_routes({job: {"target": "cloud"}}, self.svc.services)
+        to = "language" if job == "memory" else "cloud"
+        status = await device.provider.apply_routes({job: {"target": to}}, self.svc.services)
         await self.svc.prune_relays(device_id, status)
-        record = {"job": job, "service_name": entry.get("service_name"), "at_ms": int(self.clock() * 1000)}
+        record = {"job": job, "to": to, "service_name": entry.get("service_name"), "at_ms": int(self.clock() * 1000)}
         self.fallbacks.setdefault(device_id, []).append(record)
         self.health.get(device_id, {}).pop(job, None)
         self._publish(device_id, job, {**entry, "state": "fell_back"}, fell_back=True)

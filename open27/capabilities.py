@@ -30,7 +30,7 @@ from .transport.client import DeviceClient
 @dataclass(frozen=True)
 class Capability:
     id: str
-    category: str  # voice | expression | movement | screen | system
+    category: str  # agent | voice | expression | movement | screen | system
     description: str
     device_flag: str | None = None
     default: str = "documented_untested"
@@ -38,6 +38,15 @@ class Capability:
 
 
 CATALOG: tuple[Capability, ...] = (
+    Capability("agent.message", "agent", "Exchange one silent text turn with CODIE's own agent", notes="default: no interruption, tools, or retained history; requires CODIE orchestration in the host app"),
+    Capability("agent.speech", "agent", "CODIE speaks her reply to an agent message aloud (speech=device)"),
+    Capability("agent.memory", "agent", "Keep an agent message in CODIE's chat history or memory (retention=chat/full)",
+               notes="CODIE is single-user: kept messages count as the owner's own words"),
+    Capability("agent.tools", "agent", "Let CODIE use her tools while answering an agent message (tools=all)",
+               notes="an outside app's message can then trigger device and external tool actions"),
+    Capability("agent.cancel", "agent", "Check or cancel a running agent turn"),
+    Capability("conversation.state", "system", "Read whether CODIE is idle, listening, thinking or talking"),
+    Capability("voice.say", "voice", "Speak exact text in CODIE's voice, without a model or chat history"),
     Capability("voice.capture", "voice", "Push-to-talk recording from the device microphone (30 s cap)"),
     Capability("voice.playback", "voice", "Play host audio through a media session, with final status"),
     Capability("system.proactive_control", "system", "Suspend and restore the device's own proactive conversation"),

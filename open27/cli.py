@@ -175,13 +175,19 @@ def cmd_mode(args: argparse.Namespace) -> int:
 
 
 def _print_provider_status(status: dict[str, Any]) -> None:
-    names = {"llm": "language model", "vlm": "vision", "asr": "speech recognition", "tts": "voice"}
-    print(f"   backend {status['backend']}, architecture {status['architecture']}"
+    names = {"llm": "language model", "vlm": "vision", "asr": "speech recognition", "tts": "voice",
+             "memory": "memory (summaries, memories, diary)"}
+    print(f"   backend {status['backend']}, conversation mode {status.get('architecture_name') or status['architecture']}"
           + ("  (Open27 changes in place; undo with: open27 provider restore)" if status["applied"] else ""))
+    if status.get("editable") is False:
+        warn("Open27 only changes jobs in the Speech Pipeline mode; this mode is shown as it is")
     for r in status["routes"]:
         where = (f"{r['provider']} {r['model'] or ''} at {r['base_url']}" if r["target"] == "provider"
-                 else "CODE27's cloud" if r["target"] == "company_cloud" else r["target"])
-        (ok if r["target"] == "provider" else warn)(f"{names.get(r['capability'], r['capability'])}: {where}")
+                 else "CODE27's cloud" if r["target"] == "company_cloud"
+                 else "same as the language model" if r["target"] == "conversation" else r["target"])
+        if r.get("options"):
+            where += "  (" + ", ".join(f"{k}={v}" for k, v in r["options"].items()) + ")"
+        (ok if r["target"] in ("provider", "conversation") else warn)(f"{names.get(r['capability'], r['capability'])}: {where}")
 
 
 async def cmd_provider(args: argparse.Namespace) -> int:

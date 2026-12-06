@@ -88,6 +88,7 @@ class EventStream:
         reconnect_delays: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0),
         max_reconnects: int | None = None,
         handshake_timeout: float = 10.0,
+        monitor_events: bool = True,
     ) -> None:
         self.client = client
         self.topics = self._check(topics)
@@ -96,6 +97,7 @@ class EventStream:
         self.reconnect_delays = reconnect_delays or (1.0,)
         self.max_reconnects = max_reconnects
         self.handshake_timeout = handshake_timeout
+        self.monitor_events = monitor_events
         self._socket: Any = None
         self._closed = False
 
@@ -112,6 +114,9 @@ class EventStream:
         return self.client.credentials.device_id if self.client.credentials else ""
 
     def _open27(self, topic: str, data: Any = None) -> Event:
+        if self.monitor_events:
+            self.client.observe({"kind": "event", "phase": "lifecycle", "transport": "websocket",
+                                 "topic": topic, "origin": "Open27", "destination": "Open27"})
         return Event("open27", topic, data, device_id=self.device_id)
 
     async def subscribe(self, topics: Iterable[str]) -> None:
@@ -159,6 +164,9 @@ class EventStream:
         if not kind or kind in _CONTROL:
             return None
         data = message.get("data", {k: v for k, v in message.items() if k not in {"type", "event", "topic"}})
+        if self.monitor_events:
+            self.client.observe({"kind": "event", "phase": "receive", "transport": "websocket", "topic": kind,
+                                 "origin": "CODIE", "destination": "Open27"}, data)
         return Event("device", kind, data, device_id=self.device_id)
 
     async def __aiter__(self) -> AsyncIterator[Event]:

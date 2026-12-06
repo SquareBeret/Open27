@@ -237,6 +237,24 @@ class RoutingServiceTests(ServiceCase):
         # stored next to the pairing credentials, not in the user's real config folder
         self.assertTrue((Path(self.rig.tmp.name) / "services.json").exists())
 
+    def test_a_job_routed_to_your_app_shows_as_the_apps(self):
+        device_id = self.pair("codie-a.test")
+        app = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "My app", "is_app": True,
+                                                   "base_url": "http://192.168.1.20:8000/v1"}, headers=self.auth).json()
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {
+            "llm": {"target": "service", "service_id": app["id"], "model": "sim-model"}}}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["privacy"]["jobs"]["llm"], "app")
+
+    def test_agent_message_options_are_logged(self):
+        device_id = self.pair("codie-a.test")
+        r = self.http.post(f"/v1/devices/{device_id}/commands", json={"command": "agent.message", "params": {
+            "text": "[App] remember this", "retention": "chat", "tools": "all"}}, headers=self.auth)
+        self.assertEqual(r.json()["state"], "completed", r.text)
+        log = self.http.get("/v1/log", headers=self.auth).json()
+        entries = log["entries"] if isinstance(log, dict) else log
+        self.assertTrue(any("kept (chat)" in e["message"] and "tools allowed" in e["message"] for e in entries), entries)
+
     def test_test_apply_mixed_routes_and_restore(self):
         device_id = self.pair("codie-a.test")
         fake = self.rig.by_id[device_id]
@@ -280,6 +298,77 @@ class RoutingServiceTests(ServiceCase):
         self.assertEqual(r, {"in_charge": "codie", "mode": "provider", "proactive_suspended": False, "lease": None})
         self.assertTrue(fake.proactive["enabled"])
         self.assertEqual(self.http.put(f"/v1/devices/{device_id}/in-charge", json={"who": "me"}, headers=self.auth).status_code, 400)
+
+
+class NativeRoutingServiceTests(ServiceCase):
+    """CR18: Memory, route options, conversation mode and read-only prompt settings through the service."""
+
+    def test_memory_and_options_through_the_service(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        local = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "Ollama",
+                                                     "base_url": "http://192.168.1.20:11434/v1"}, headers=self.auth).json()
+        catalog = self.http.get(f"/v1/devices/{device_id}/provider/catalog", headers=self.auth).json()
+        entry = next(c for c in catalog["providers"] if c["id"] == "custom_openai_compatible")
+        self.assertIn("reasoning_effort", {c["key"] for c in entry["controls"]["memory"]})
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {
+            "llm": {"target": "service", "service_id": local["id"], "model": "sim-small", "options": {"reasoning_effort": "low"}},
+            "memory": {"target": "cloud"}}}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        routes = {x["capability"]: x for x in body["routes"]}
+        self.assertEqual(routes["llm"]["options"], {"reasoning_effort": "low"})
+        self.assertEqual(routes["memory"]["target"], "company_cloud")
+        self.assertEqual(body["privacy"]["jobs"]["memory"], "code27")
+        self.assertEqual(routes["llm"]["evidence"], {"observable": False}, "not relayed, so Open27 can't see its traffic")
+        bad = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {
+            "llm": {"target": "service", "service_id": local["id"], "model": "sim-small", "options": {"reasoning_effort": "none"}}}},
+            headers=self.auth)
+        self.assertEqual(bad.status_code, 400)
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {"memory": {"target": "language"}}}, headers=self.auth)
+        self.assertEqual(fake.ai_routes["pipeline_llm"]["target_type"], "conversation")
+
+    def test_other_modes_are_refused_with_a_reason(self):
+        device_id = self.pair("codie-a.test")
+        self.rig.by_id[device_id].ai_architecture = "realtime"
+        status = self.http.get(f"/v1/devices/{device_id}/routing", headers=self.auth).json()
+        self.assertFalse(status["editable"])
+        self.assertEqual(status["architecture_name"], "Unified speech model")
+        r = self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {"llm": {"target": "cloud"}}}, headers=self.auth)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Speech Pipeline", r.json()["error"]["message"])
+
+    def test_putting_everything_back_also_hands_control_back_to_codie(self):
+        device_id = self.pair("codie-a.test")
+        self.http.post(f"/v1/devices/{device_id}/routing", json={"routes": {"llm": {"target": "cloud"}, "memory": {"target": "cloud"}}},
+                       headers=self.auth)
+        self.assertEqual(self.http.put(f"/v1/devices/{device_id}/in-charge", json={"who": "app"}, headers=self.auth).status_code, 200)
+        body = self.http.post(f"/v1/devices/{device_id}/provider/restore", headers=self.auth).json()
+        self.assertEqual(body["in_charge"], "codie")
+        self.assertFalse(body["proactive_suspended"])
+        self.assertEqual(self.http.get(f"/v1/devices/{device_id}/routing", headers=self.auth).json()["in_charge"], "codie")
+
+    def test_prompt_settings_are_readable_and_never_written(self):
+        device_id = self.pair("codie-a.test")
+        fake = self.rig.by_id[device_id]
+        body = self.http.get(f"/v1/devices/{device_id}/prompt-settings", headers=self.auth).json()
+        self.assertEqual(body["system_prompt"], "")
+        self.assertTrue(body["sections"]["history"])
+        self.assertEqual(self.http.put(f"/v1/devices/{device_id}/prompt-settings", json={"history": False},
+                                       headers=self.auth).status_code, 405)
+        self.assertEqual(fake.ai_prompt_writes, [])
+
+    def test_relay_evidence_pairs_requests_with_replies(self):
+        svc = self.app.state.service
+        svc.note_evidence("s1", {"phase": "send", "operation_id": "op1", "request_kind": "memory", "reasoning_effort": "low",
+                                 "max_tokens": 256, "model": "qwen3:14b"})
+        svc.note_evidence("s1", {"phase": "receive", "operation_id": "op1", "finish_reason": "stop", "tool_calls": 0,
+                                 "content_chars": 2, "reasoning_chars": 1800, "status_code": 200})
+        svc.note_evidence("s1", {"phase": "receive", "operation_id": "unknown", "reasoning_chars": 5})
+        entry = svc.relay_evidence["s1"]["memory"]
+        self.assertEqual(entry["sent"], {"reasoning_effort": "low", "max_tokens": 256})
+        self.assertEqual(entry["reply"]["reasoning_chars"], 1800)
+        self.assertNotIn("conversation", svc.relay_evidence["s1"])
 
 
 class RelayServiceTests(ServiceCase):
@@ -892,6 +981,167 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.main(["devices"]), 1)
         finally:
             cli.DeviceClient = original
+
+
+class AppPairingTests(unittest.TestCase):
+    """Pairing with the host's own app (CR14 c6): Open27 asks, the app approves and issues the key."""
+
+    APP = "http://127.0.0.1:8000"
+
+    def start_with(self, **app_options):
+        from open27.sim.fake_device import FakePairingApp
+        self.fake_app = FakePairingApp(**app_options)
+        self.rig = Rig()
+        svc = self.rig.service()
+        svc.app_pairings.client.transport = self.fake_app.transport
+        svc.app_pairings.min_poll_s = 0
+        self.svc = svc
+        self.http = TestClient(create_app(svc))
+        self.http.__enter__()
+        self.auth = {"Authorization": f"Bearer {self.rig.settings.token}"}
+        r = self.http.post("/v1/pairing", json={"host": "codie-a.test", "port": 8081}, headers=self.auth)
+        code = self.rig.devices["codie-a.test"].displayed_code
+        r = self.http.post(f"/v1/pairing/{r.json()['pairing_id']}/confirm", json={"code": code}, headers=self.auth)
+        self.device_id = r.json()["device"]["device_id"]
+
+    def tearDown(self):
+        if hasattr(self, "http"):
+            self.http.__exit__(None, None, None)
+            self.rig.close()
+
+    def pair(self, address=APP):
+        return self.http.post("/v1/app-pairing", json={"address": address, "device_id": self.device_id}, headers=self.auth)
+
+    def wait(self, pairing_id):
+        import time
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = self.http.get(f"/v1/app-pairing/{pairing_id}", headers=self.auth).json()
+            if status["state"] != "pending":
+                return status
+            time.sleep(0.02)
+        self.fail("pairing stayed pending")
+
+    def services(self):
+        return self.http.get("/v1/services", headers=self.auth).json()["services"]
+
+    def test_happy_path_saves_a_relayed_app_service_with_the_issued_key(self):
+        self.start_with()
+        check = self.http.post("/v1/app-pairing/check", json={"address": self.APP}, headers=self.auth).json()
+        self.assertEqual(check, {"supported": True, "app_name": "Fixture App", "replaces": None, "replaces_name": None})
+        r = self.pair()
+        self.assertEqual(r.status_code, 201, r.text)
+        started = r.json()
+        self.assertRegex(started["code"], r"^\d{6}$")
+        sent = self.fake_app.received[0]
+        self.assertEqual((sent["device_id"], sent["code"]), (self.device_id, started["code"]))
+        self.assertGreaterEqual(len(sent["verifier"]), 32)
+        status = self.wait(started["pairing_id"])
+        self.assertEqual(status["state"], "saved", status)
+        self.assertNotIn("code", status)
+        [service] = self.services()
+        self.assertEqual(service["id"], status["service_id"])
+        self.assertEqual((service["name"], service["base_url"], service["is_app"], service["relay"], service["has_key"]),
+                         ("Fixture App", "http://127.0.0.1:8000/relay/v1", True, True, True))
+        self.assertEqual(self.svc.services.key(service["id"]), self.fake_app.issued[0])
+        self.assertEqual(self.fake_app.collects, 1)  # collected once
+
+    def test_the_key_and_verifier_never_reach_the_page_or_the_log(self):
+        self.start_with()
+        started = self.pair().json()
+        self.wait(started["pairing_id"])
+        key, verifier = self.fake_app.issued[0], self.fake_app.received[0]["verifier"]
+        seen = json.dumps(started) + json.dumps(self.http.get(f"/v1/app-pairing/{started['pairing_id']}", headers=self.auth).json()) \
+            + json.dumps(self.services()) + json.dumps(self.http.get("/v1/log", headers=self.auth).json())
+        seen += Path(self.svc.activity.path).read_text(encoding="utf-8")
+        self.assertNotIn(key, seen)
+        self.assertNotIn(verifier, seen)
+        messages = [e["message"] for e in self.http.get("/v1/log", headers=self.auth).json()["entries"]]
+        self.assertIn("Paired with Fixture App: service saved", messages)
+
+    def test_collect_is_single_use(self):
+        self.start_with()
+        started = self.pair().json()
+        self.wait(started["pairing_id"])
+        [request_id] = self.fake_app.requests
+        again = self.fake_app.handle(__import__("httpx").Request(
+            "POST", f"{self.APP}/pair/v1/requests/{request_id}/collect",
+            json={"verifier": self.fake_app.received[0]["verifier"]}))
+        self.assertEqual(again.status_code, 410)
+
+    def test_denied_and_expired_say_so(self):
+        self.start_with(answer="deny")
+        status = self.wait(self.pair().json()["pairing_id"])
+        self.assertEqual((status["state"], status["reason"]), ("denied", "The user said no"))
+        self.assertEqual(self.services(), [])
+        self.tearDown()
+        self.start_with(answer="expire")
+        self.assertEqual(self.wait(self.pair().json()["pairing_id"])["state"], "expired")
+        self.tearDown()
+        self.start_with(answer=None, expires_in_s=0.2)
+        status = self.wait(self.pair().json()["pairing_id"])
+        self.assertEqual(status["state"], "expired")
+        self.assertEqual(len(self.fake_app.cancelled), 1)  # Open27 told the app to drop it
+        self.assertEqual(self.services(), [])
+
+    def test_cancel_drops_the_request_at_the_app(self):
+        self.start_with(answer=None)
+        started = self.pair().json()
+        r = self.http.delete(f"/v1/app-pairing/{started['pairing_id']}", headers=self.auth)
+        self.assertEqual(r.json()["state"], "cancelled")
+        self.assertEqual(len(self.fake_app.cancelled), 1)
+
+    def test_only_apps_on_this_computer(self):
+        self.start_with()
+        for address in ("http://192.168.1.20:8000", "http://example.com", "ftp://127.0.0.1:21"):
+            r = self.pair(address)
+            self.assertEqual(r.status_code, 400, address)
+            self.assertIn("on this computer", r.json()["error"]["message"])
+        self.assertEqual(self.fake_app.received, [])
+        self.assertEqual(self.pair("http://localhost:8000").status_code, 201)
+
+    def test_wrong_shapes_and_redirects_are_refused_before_anything_is_sent(self):
+        for shape in ("discovery", "version", "redirect"):
+            self.start_with(shape=shape)
+            r = self.pair()
+            self.assertIn(r.status_code, (400, 404), (shape, r.text))
+            self.assertEqual(self.fake_app.received, [], shape)
+            check = self.http.post("/v1/app-pairing/check", json={"address": self.APP}, headers=self.auth).json()
+            self.assertFalse(check["supported"], shape)
+            self.tearDown()
+        self.start_with(has_pairing=False)
+        self.assertIn("doesn't offer pairing", self.pair().json()["error"]["message"])
+
+    def test_an_address_off_this_computer_in_the_collect_is_not_saved(self):
+        self.start_with(shape="base_url")
+        status = self.wait(self.pair().json()["pairing_id"])
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(self.services(), [])
+
+    def test_pairing_again_replaces_the_service_at_the_same_address(self):
+        self.start_with()
+        manual = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "My app",
+                                                      "base_url": "http://localhost:8000/old/v1", "api_key": "old-key",
+                                                      "is_app": True, "relay": True}, headers=self.auth).json()
+        check = self.http.post("/v1/app-pairing/check", json={"address": self.APP}, headers=self.auth).json()
+        self.assertEqual((check["replaces"], check["replaces_name"]), (manual["id"], "My app"))
+        status = self.wait(self.pair().json()["pairing_id"])
+        self.assertEqual((status["state"], status["service_id"], status["replaces"]), ("saved", manual["id"], manual["id"]))
+        [service] = self.services()
+        self.assertEqual(service["base_url"], "http://127.0.0.1:8000/relay/v1")
+        self.assertEqual(self.svc.services.key(manual["id"]), self.fake_app.issued[0])
+
+    def test_app_refusals_carry_the_apps_reason(self):
+        self.start_with(answer=None)
+        self.pair()
+        r = self.pair()  # the app holds one pending request at a time
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"]["message"], "Another pairing request is waiting for approval")
+
+    def test_device_must_be_paired(self):
+        self.start_with()
+        r = self.http.post("/v1/app-pairing", json={"address": self.APP, "device_id": "nope"}, headers=self.auth)
+        self.assertEqual(r.status_code, 400)
 
 
 if __name__ == "__main__":

@@ -87,3 +87,31 @@ Tested from the "Who does the thinking?" step on 2026-11-29, against the same de
 | Routed service disappears mid-conversation (CR10) | **observed: no fallback** | Open27 stopped (relay gone), Language on the relay. After a long pause CODIE showed a written error and gave no answer; `provider-errors/latest`: `source: runtime`, `NETWORK_ERROR … dial tcp 192.168.76.156:11435: i/o timeout`. No silent move to CODE27's cloud. The on-screen text is the background-update message, not "can't reach the model". When the relay came back, CODIE's next turn went to the local model (about 78 KB) |
 
 Setup page fixes found during this run: the provider type "Alibaba Cloud (Qwen)" had been labelled as a local server (now only the generic OpenAI-compatible type is), and the address box's example text showed the computer's real address, so it looked filled in (now a generic hint).
+
+## Stage 5: Memory, route options and conversation mode (CR18)
+
+Read-only checks on 2026-12-05 (GET only, nothing changed on the device), firmware `261125204`.
+
+| Check | Result | Notes |
+|---|---|---|
+| Conversation mode and backend | **observed** | `architecture: chained` (Speech Pipeline), backend `local_harness` |
+| Stored routes | **observed** | `llm` on the relayed Ollama profile (`qwen3:14b`, `openai_chat_completions`); `asr`, `tts`, `vlm` on CODE27's cloud; `pipeline_llm` (Memory) `target_type: conversation`, so the same model as Language; `realtime_llm` on CODE27's cloud; no `live_*` routes stored |
+| Global system prompt | **observed: empty** | `prompt-settings.system_prompt` is `false`. The persona text seen in captured requests is the character profile, not the global prompt |
+| Prompt sections | **observed** | About me, background model, character, conversation rules, dialogue state, diary, historical visual, history, memory, music, rendered visual, rolling summary, runtime and tools are on |
+| Route options offered for the OpenAI-compatible type | **observed** | `max_output_tokens` (at least 1); `reasoning_effort` low, medium or high (no `none`; the Qwen type offers `none`); `speed` 0.25 to 4 for the voice; `web_search` only with the Responses format |
+| Latest provider error | **observed** | `source: context_maintenance`, "memory extraction failed: provider returned no tool call when one was required", reported as `NETWORK_ERROR` |
+
+| Slow replies and connection errors after applying routes | **observed: cause found** | Each Apply re-saved the service's profile with its key; CODIE then marks the credential `untested` and reports `local_harness_ready: false` (`AI_PROVIDER_CREDENTIAL_UNTESTED`). In that state she was slow on both Ollama and Grok, and once switched back to the `cloud` backend by herself. The working state earlier in the day had the profile `valid` (tested after applying). Open27 now skips re-saving unchanged profiles and runs CODIE's test after a save |
+| Thinking depth on `qwen3:14b` through Ollama 0.32 (direct requests from this PC) | **observed** | `low` and `high` don't reduce thinking (about 1,000 to 1,400 characters either way, 3 to 4 s); only `none` turns it off (2.2 s, 41 tokens). Forced tool call (`tool_choice: required`): 3.6 s with thinking, 0.5 s without, 4/4 tool calls either way. CODIE offers only low/medium/high for the OpenAI-compatible type |
+| Context size | **observed: not the cause** | Ollama runs qwen3:14b with a 16,384-token context; CODIE's largest requests in the morning capture were about 9,000 tokens |
+
+Still to run, with someone talking to CODIE (CR18 step 7):
+
+| Check | Result | Notes |
+|---|---|---|
+| Spec re-downloaded from CODIE and compared with the saved copy | not yet run | The saved spec has 161 operations; the update post says 159 |
+| Memory on its own local model, Language unchanged | not yet run | Does a Memory-only route work in the Speech Pipeline? Watch the relay for Memory requests (a forced tool call) going to the Memory model |
+| Memory on CODE27's cloud | not yet run | Privacy shows partial and names Memory; no Memory requests in the relay |
+| Thinking depth low vs high on `qwen3:14b` | not yet run | Is `reasoning_effort` in the request the relay sees, and does the reply's thinking size (`reasoning_chars`) change? |
+| When a route or option change takes effect | not yet run | Mid-conversation, or from the next session |
+| Apply and Put everything back with options set | not yet run | Routes, Memory and options identical to the backup afterwards |

@@ -24,8 +24,8 @@ from typing import Any
 
 LIMIT = 500
 LEVELS = ("info", "warning", "problem")
-JOB_NAMES = {"llm": "Language model", "asr": "Speech recognition", "tts": "CODIE's voice", "vlm": "Vision"}
-_SECRET_KEYS = {"api_key", "key", "token", "secret", "authorization", "audio_base64", "image_base64"}
+JOB_NAMES = {"llm": "Language model", "asr": "Speech recognition", "tts": "CODIE's voice", "vlm": "Vision", "memory": "Memory"}
+_SECRET_KEYS = {"api_key", "key", "token", "secret", "verifier", "authorization", "audio_base64", "image_base64"}
 
 
 def _clean(value: Any) -> Any:
@@ -59,6 +59,13 @@ def describe(event: dict[str, Any]) -> tuple[str, str] | None:
         if state == "ok":
             return "info", f"{job}: {who} answers"
         return None
+    if topic == "provider.backend":
+        if data.get("services_ignored"):
+            names = ", ".join(JOB_NAMES.get(j, j) for j in data.get("jobs") or []) or "its jobs"
+            if data.get("reason") and data.get("reason") != "cloud_backend":
+                return "warning", f"CODIE's local brain isn't ready ({data['reason']}), so the services chosen for {names} aren't being used"
+            return "warning", f"CODIE is on her cloud backend, so the services chosen for {names} aren't being used"
+        return "info", "CODIE's local backend is back: the services chosen for her jobs are used again"
     if topic == "in_charge.changed":
         who_leads = "your app" if data.get("in_charge") == "app" else "CODIE"
         if data.get("reason") == "app_timeout":
@@ -78,6 +85,10 @@ def describe(event: dict[str, Any]) -> tuple[str, str] | None:
             return "problem", f"Test '{name}' failed: {error}"
         if state not in ("completed", "accepted"):
             return "warning", f"Command {command} {state}: {error}"
+        options = data.get("options") or {}
+        if command == "agent.message" and options:
+            said = {"speech": "spoken aloud", "retention": f"kept ({options.get('retention')})", "tools": "tools allowed"}
+            return "info", "An app messaged CODIE: " + ", ".join(said[k] for k in ("speech", "retention", "tools") if k in options)
         return None
     if topic == "device.paired":
         return "info", f"Paired with {data.get('name') or 'CODIE'}"
@@ -89,6 +100,17 @@ def describe(event: dict[str, Any]) -> tuple[str, str] | None:
         return "info", "CODIE answers again"
     if topic == "connection.failed":
         return "warning", f"Lost the event stream from CODIE: {data.get('message') or ''}".strip()
+    if topic == "pairing.changed":
+        app, state, reason = data.get("app_name") or "Your app", data.get("state"), data.get("reason")
+        if state == "pending":
+            return "info", f"Asked {app} to pair; waiting for approval in {app}"
+        if state == "saved":
+            return "info", f"Paired with {app}: " + ("its service was updated" if data.get("replaces") else "service saved")
+        if state == "cancelled":
+            return "info", f"Pairing with {app} cancelled"
+        if state in ("denied", "expired"):
+            return "warning", f"Pairing with {app} didn't go through: {reason or state}"
+        return "problem", f"Pairing with {app} failed: {reason or 'no reason given'}"
     if topic == "service.started":
         return "info", "Open27 started; entries resume from here"
     return None

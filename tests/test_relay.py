@@ -10,8 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
-from open27.provider.relay import RelayManager, check_reachable, relayed_url, split_target
+import json
+from collections import deque
+
+from open27.provider.relay import (RelayManager, RequestRewriter, check_reachable, llm_metadata, relayed_url,
+                                   split_target)
 
 
 async def _server(handler):
@@ -34,6 +39,140 @@ class AddressTests(unittest.TestCase):
 
     def test_relayed_url_keeps_the_path(self):
         self.assertEqual(relayed_url("http://127.0.0.1:11434/v1", "192.168.1.20", 11435), "http://192.168.1.20:11435/v1")
+
+
+class LlmMetadataTests(unittest.TestCase):
+    """CR18: settings and counts of a model exchange, never its text."""
+
+    def test_a_forced_tool_call_is_a_memory_request(self):
+        sent = llm_metadata({"messages": [], "tool_choice": {"type": "function", "function": {"name": "update"}},
+                             "reasoning_effort": "low", "max_completion_tokens": 512}, request=True)
+        self.assertEqual(sent, {"request_kind": "memory", "reasoning_effort": "low", "max_tokens": 512})
+        self.assertEqual(llm_metadata({"messages": [], "reasoning": {"effort": "high"}, "think": False}, request=True),
+                         {"request_kind": "conversation", "reasoning_effort": "high", "think": False})
+        self.assertEqual(llm_metadata({"model": "x"}, request=True), {}, "not a chat request")
+
+    def test_a_reply_that_spent_its_budget_thinking(self):
+        reply = llm_metadata({"choices": [{"finish_reason": "length",
+                                           "message": {"content": "", "reasoning": "hmm " * 100}}]}, request=False)
+        self.assertEqual(reply, {"finish_reason": "length", "tool_calls": 0, "content_chars": 0, "reasoning_chars": 400})
+        tools = llm_metadata({"choices": [{"finish_reason": "tool_calls",
+                                           "message": {"content": None, "tool_calls": [{"id": "a"}]}}]}, request=False)
+        self.assertEqual(tools["tool_calls"], 1)
+        self.assertEqual(llm_metadata("not json", request=False), {})
+
+
+OFF = lambda: {"reasoning_effort": "none"}  # noqa: E731
+
+
+def _chat(body: dict, *, path: str = "/v1/chat/completions", chunked: bool = False) -> bytes:
+    raw = json.dumps(body).encode()
+    if chunked:
+        half = len(raw) // 2
+        framed = b"%x\r\n%s\r\n%x\r\n%s\r\n0\r\n\r\n" % (half, raw[:half], len(raw) - half, raw[half:])
+        return (b"POST " + path.encode() + b" HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n" + framed)
+    return (b"POST " + path.encode() + b" HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw)
+
+
+def _split(data: bytes) -> list[tuple[bytes, dict]]:
+    """``(head, json body)`` of each request in ``data`` (Content-Length framing)."""
+    out = []
+    while data:
+        head, _, rest = data.partition(b"\r\n\r\n")
+        length = int([h.split(b":")[1] for h in head.split(b"\r\n") if h.lower().startswith(b"content-length")][0])
+        out.append((head, json.loads(rest[:length]) if length else {}))
+        data = rest[length:]
+    return out
+
+
+class RequestRewriterTests(unittest.TestCase):
+    """Thinking depth "off": the relay sets reasoning_effort none on CODIE's chat requests, and notes the settings."""
+
+    def run_through(self, data: bytes, options=OFF, step: int = 0) -> tuple[bytes, deque]:
+        facts: deque = deque()
+        rw = RequestRewriter(options, facts)
+        pieces = [data[i:i + step] for i in range(0, len(data), step)] if step else [data]
+        return b"".join(rw.feed(p) for p in pieces) + rw.close(), facts
+
+    def test_thinking_off_overrides_codies_choice_and_fixes_the_length(self):
+        out, facts = self.run_through(_chat({"model": "qwen3:14b", "messages": [{"role": "user", "content": "hé"}],
+                                             "reasoning_effort": "low"}), step=7)
+        (head, body), = _split(out)
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["messages"][0]["content"], "hé")
+        self.assertEqual(list(facts), [{"request_kind": "conversation", "reasoning_effort": "none", "thinking_off": True,
+                                        "codie_reasoning_effort": "low", "length_field": "none"}])
+
+    def test_without_the_setting_the_request_goes_on_as_the_exact_bytes(self):
+        req = _chat({"model": "m", "messages": [], "tool_choice": "required", "max_tokens": 300})
+        out, facts = self.run_through(req, options=lambda: None, step=5)
+        self.assertEqual(out, req)
+        self.assertEqual(list(facts), [{"request_kind": "memory", "max_tokens": 300, "length_field": "max_tokens"}])
+
+    def test_chunked_chat_requests_are_rewritten_with_a_length(self):
+        out, _ = self.run_through(_chat({"model": "m", "messages": []}, chunked=True), step=3)
+        (head, body), = _split(out)
+        self.assertNotIn(b"chunked", head.lower())
+        self.assertEqual(body["reasoning_effort"], "none")
+
+    def test_other_requests_stream_and_keep_alive_requests_each_get_their_turn(self):
+        get = b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n"
+        other = b"POST /api/show HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        data = get + _chat({"model": "m", "messages": []}) + other + _chat({"model": "n", "messages": []})
+        out, facts = self.run_through(data, step=11)
+        self.assertTrue(out.startswith(get))
+        self.assertIn(other, out)
+        bodies = [b for h, b in _split(out[len(get):])]
+        self.assertEqual([b.get("reasoning_effort") for b in bodies], ["none", None, "none"])
+        self.assertEqual([f.get("thinking_off") for f in facts], [None, True, None, True])
+
+    def test_anything_it_cannot_follow_passes_through_untouched(self):
+        for data in (b"hello codie",
+                     b"POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n"
+                     b"Content-Length: 2\r\n\r\n{}",
+                     _chat({"model": "m", "messages": []})[:-3]):  # the connection ended mid-request
+            with self.subTest(data=data[:30]):
+                self.assertEqual(self.run_through(data, step=4)[0], data)
+
+    def test_a_body_that_is_not_json_goes_on_unchanged(self):
+        req = (b"POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nnope!")
+        self.assertEqual(self.run_through(req)[0], req)
+
+
+class ThinkingOffRelayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_server_receives_thinking_off_and_the_record_says_so(self):
+        got: list[bytes] = []
+
+        async def server(reader, writer):
+            got.append(await reader.readuntil(b"\r\n\r\n"))
+            length = int([h.split(b":")[1] for h in got[0].split(b"\r\n") if h.lower().startswith(b"content-length")][0])
+            got.append(await reader.readexactly(length))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            await writer.drain()
+            writer.close()
+
+        upstream, port = await _server(server)
+        relays = RelayManager()
+        try:
+            relay = await relays.ensure("svc", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=port, allow={"127.0.0.1"})
+            records: list[dict] = []
+            relay.observer = lambda fields, payload=None: records.append(fields)
+            relay.request_options = OFF
+            reader, writer = await asyncio.open_connection("127.0.0.1", relay.listen_port)
+            writer.write(_chat({"model": "qwen3:14b", "messages": [], "reasoning_effort": "high"}))
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.read(), 3)
+            writer.close()
+            self.assertTrue(reply.startswith(b"HTTP/1.1 200"))
+            self.assertEqual(json.loads(got[1])["reasoning_effort"], "none")
+            sent = [r for r in records if r.get("phase") == "send" and r.get("status") == "observed"]
+            self.assertEqual(sent[0]["codie_reasoning_effort"], "high")
+            self.assertEqual(sent[0]["length_field"], "none")
+        finally:
+            await relays.close_all()
+            upstream.close()
 
 
 class RelayTests(unittest.IsolatedAsyncioTestCase):
@@ -73,10 +212,16 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((relay.refused, relay.connections), (1, 0))
 
     async def test_prefers_the_port_after_the_servers_and_moves_on_when_taken(self):
-        first = await self.relays.ensure("a", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=self.port, allow=set())
-        self.assertEqual(first.listen_port, self.port + 1)
-        second = await self.relays.ensure("b", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=self.port, allow=set())
-        self.assertEqual(second.listen_port, self.port + 2)
+        # Adjacent ephemeral ports can belong to unrelated apps on Windows.
+        # Control bind availability here; other tests exercise real sockets.
+        servers = [Mock(wait_closed=AsyncMock()), Mock(wait_closed=AsyncMock())]
+        with patch("open27.provider.relay.asyncio.start_server", new_callable=AsyncMock) as bind:
+            bind.side_effect = [servers[0], OSError("address in use"), servers[1]]
+            first = await self.relays.ensure("a", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=self.port, allow=set())
+            self.assertEqual(first.listen_port, self.port + 1)
+            second = await self.relays.ensure("b", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=self.port, allow=set())
+            self.assertEqual(second.listen_port, self.port + 2)
+            self.assertEqual([call.args[2] for call in bind.call_args_list], [self.port + 1, self.port + 1, self.port + 2])
 
     async def test_same_settings_keep_the_relay_and_close_stops_it(self):
         relay = await self.relays.ensure("svc", listen_host="127.0.0.1", target_host="127.0.0.1", target_port=self.port, allow=set())

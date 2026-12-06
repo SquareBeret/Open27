@@ -52,9 +52,11 @@ from ..provider.relay import RelayManager, check_reachable, split_target
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
-from .api import DEFAULT_TOPICS, Device
+from .api import AGENT_OPTIONS, DEFAULT_TOPICS, Device
 from .schemas import CONTRACT_VERSION
 from .activity import LEVELS, ActivityLog
+from .monitor import Monitor
+from .app_pairing import AppPairings
 from .watch import RouteWatcher
 
 UI_DIR = Path(__file__).resolve().parent.parent / "setup_ui"
@@ -103,6 +105,7 @@ class Service:
         bind: str = "127.0.0.1",
         port: int = 2727,
         allowed_hosts: set[str] | None = None,
+        app_transport: Any = None,
     ) -> None:
         self.allowed_hosts = set(allowed_hosts or LOOPBACK)
         self.store = store or CredentialStore()
@@ -121,13 +124,24 @@ class Service:
         self.build = build_fingerprint()  # the code this process is running; compared with the code on disk
         self.relays = RelayManager()
         self.relay_users: dict[str, set[str]] = {}  # device id -> relayed service ids its routes use
+        # relayed service id -> {"conversation"|"memory": last request and reply facts}: evidence of what CODIE
+        # sent (options) and what came back (thinking, tool calls). Counts and settings only.
+        self.relay_evidence: dict[str, dict[str, dict[str, Any]]] = {}
+        self._relay_kinds: dict[str, str] = {}  # operation id -> request kind, until its reply arrives
         self.maintain_relays = False  # serve() turns on the background work: relays, health checks, leases
         self.watcher = RouteWatcher(self)
         self.leases: dict[str, dict[str, Any]] = {}     # device id -> {"lease_s", "expires_at"} while an app leads
         self.handbacks: dict[str, dict[str, Any]] = {}  # device id -> last time control went back to CODIE by itself
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self.activity = ActivityLog(Path(self.store.path).parent / "activity.jsonl")
+        self.monitor = Monitor(Path(self.store.path).parent / "comms.json")
+        self.monitor.secrets.add(self.settings.token)
+        if self.settings.repair_responses:  # the owner's choice, kept across restarts
+            self.monitor.configure(repair=True)
+        self.monitor_tasks: dict[str, asyncio.Task[Any]] = {}
         self.online_state: dict[str, bool] = {}  # device id -> did it answer last time we asked
+        # Pairing with the host's own app; a re-paired service's relay starts again at the next test or apply.
+        self.app_pairings = AppPairings(self.services, self.publish, transport=app_transport, on_saved=self._repaired)
 
     def device(self, device_id: str) -> Device:
         if device_id not in self.devices:
@@ -135,9 +149,17 @@ class Service:
             if creds is None:
                 raise errors.Unsupported(f"No paired device {device_id}")
             self.devices[device_id] = self.device_factory(creds)
+            self.monitor.secrets.update(s for s in (creds.local_secret, creds.local_session_id) if s)
+            self.devices[device_id].client.observer = lambda fields, payload=None: self.monitor.record(
+                {**fields, "device_id": device_id}, payload)
         return self.devices[device_id]
 
     async def forget(self, device_id: str) -> None:
+        task = self.monitor_tasks.pop(device_id, None)
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         device = self.devices.pop(device_id, None)
         if device:
             await device.close()
@@ -157,9 +179,34 @@ class Service:
                 queue.put_nowait(event)
 
     # ----- relays -----
+    async def monitor_cycle(self) -> None:
+        async def collect(device: Device) -> None:
+            stream = device.events()
+            try:
+                async for _ in stream:
+                    pass  # EventStream records the actual frames once, independently of viewers.
+            except Exception as exc:
+                self.monitor.record({"kind": "event", "phase": "error", "device_id": device.device_id,
+                                     "error_type": type(exc).__name__})
+            finally:
+                await stream.close()
+        wanted = {c.device_id for c in self.store.list()} if self.monitor.enabled else set()
+        for did in set(self.monitor_tasks) - wanted:
+            task = self.monitor_tasks.pop(did)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        for did in wanted:
+            task = self.monitor_tasks.get(did)
+            if task is None or task.done():
+                self.monitor_tasks[did] = asyncio.create_task(collect(self.device(did)))
+
     async def ensure_relay(self, device: Device, service_id: str) -> dict[str, Any] | None:
         """Start (or move) the relay for a relayed service so ``device`` can reach it. None if not relayed."""
         service = self.services.get(service_id)
+        secret = self.services.key(service_id)
+        if secret:
+            self.monitor.secrets.add(secret)
         if not service.get("relay"):
             return None
         here = address_toward(device.credentials.host)
@@ -169,8 +216,41 @@ class Service:
         relay = await self.relays.ensure(service_id, listen_host=here, target_host=host, target_port=port,
                                          allow={_resolve(device.credentials.host), here, "127.0.0.1"},
                                          port=service.get("relay_port"))
+        def observe(fields: dict[str, Any], payload: Any = None, sid: str = service_id) -> None:
+            self.monitor.record({**fields, "device_id": device.device_id}, payload)
+            self.note_evidence(sid, fields)
+        relay.observer = observe
+        relay.adapter_enabled = lambda: self.monitor.repair_generation if self.monitor.repair else 0
+        relay.capture_content = lambda: (self.monitor.content and self.monitor.enabled, self.monitor.generation)
+        relay.request_options = lambda sid=service_id: self._request_options(sid)
         self.services.set_relay(service_id, f"{relay.listen_host}:{relay.listen_port}", relay.listen_port)
         return relay.info()
+
+    def _request_options(self, service_id: str) -> dict[str, Any] | None:
+        """What the relay changes in this service's chat requests: thinking off (Thinking depth "off"), or nothing."""
+        try:
+            return {"reasoning_effort": "none"} if self.services.get(service_id).get("thinking_off") else None
+        except errors.Open27Error:
+            return None
+
+    def note_evidence(self, service_id: str, fields: dict[str, Any]) -> None:
+        """Keep the latest request and reply facts per relayed service and request kind."""
+        op = fields.get("operation_id")
+        if fields.get("phase") == "send" and fields.get("request_kind"):
+            if op:
+                self._relay_kinds[op] = fields["request_kind"]
+                while len(self._relay_kinds) > 64:
+                    self._relay_kinds.pop(next(iter(self._relay_kinds)))
+            entry = self.relay_evidence.setdefault(service_id, {}).setdefault(fields["request_kind"], {})
+            entry.update(sent_at_ms=int(time.time() * 1000), model=fields.get("model"),
+                         sent={k: fields[k] for k in ("reasoning_effort", "think", "max_tokens", "length_field",
+                                                       "thinking_off", "codie_reasoning_effort") if k in fields})
+            entry.pop("reply", None)
+        elif fields.get("phase") == "receive" and op in self._relay_kinds:
+            kind = self._relay_kinds.pop(op)
+            entry = self.relay_evidence.setdefault(service_id, {}).setdefault(kind, {})
+            entry["reply"] = {k: fields[k] for k in ("finish_reason", "tool_calls", "content_chars", "reasoning_chars",
+                                                      "status_code", "duration_ms") if k in fields}
 
     async def prune_relays(self, device_id: str, status: dict[str, Any]) -> None:
         """Remember which relayed services this device uses and close relays no device uses."""
@@ -236,12 +316,24 @@ class Service:
             except Exception as exc:  # device offline: try again next round
                 log.info("hand back for %s postponed: %s", device_id, exc)
 
+    async def _repaired(self, service_id: str) -> None:
+        await self.relays.close(service_id)
+        self.services.set_relay(service_id, None)
+
     async def close(self) -> None:
+        for task in self.monitor_tasks.values():
+            task.cancel()
+        for task in self.monitor_tasks.values():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self.monitor_tasks.clear()
+        await self.app_pairings.close()
         await self.relays.close_all()
         for device_id in list(self.devices):
             await self.forget(device_id)
         for p in self.pairings.values():
             await p.client.aclose()
+        await asyncio.to_thread(self.monitor.close)
 
 
 def _resolve(host: str) -> str:
@@ -347,6 +439,53 @@ def create_app(service: Service | None = None) -> Starlette:
             raise errors.InvalidRequest("'since' and 'limit' must be whole numbers")
         entries = svc.activity.query(device_id=q.get("device_id") or None, level=level, since=since, limit=limit)
         return JSONResponse({"entries": entries, "interval_s": svc.settings.log_interval_s})
+
+    async def comms(request: Request) -> Response:
+        if request.method == "DELETE":
+            svc.monitor.clear()
+        elif request.method == "PUT":
+            body = await _json(request)
+            if not body or set(body) - {"enabled", "content", "repair"} or any(type(v) is not bool for v in body.values()):
+                raise errors.InvalidRequest("Use boolean 'enabled', 'content' and/or 'repair' settings")
+            svc.monitor.configure(**body)
+            if "repair" in body:
+                svc.settings.repair_responses = body["repair"]
+        q = request.query_params
+        try:
+            since = max(0, int(q.get("since", "0")))
+            limit = max(1, min(500, int(q.get("limit", "500"))))
+        except ValueError:
+            raise errors.InvalidRequest("'since' and 'limit' must be whole numbers")
+        result = svc.monitor.snapshot(device_id=q.get("device_id", ""), kind=q.get("kind", ""),
+                                      phase=q.get("phase", ""), since=since, limit=limit)
+        result["relays"] = [{"service_id": key, **relay.info()} for key, relay in svc.relays.relays.items()]
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def comms_live(ws: WebSocket) -> None:
+        if not _token_ok(ws.query_params.get("token", "")) or not _host_ok(ws.headers.get("host", "")):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        since, generation = 0, None
+        try:
+            while True:
+                snapshot = svc.monitor.snapshot(device_id=ws.query_params.get("device_id", ""), since=since)
+                if generation is not None and generation != snapshot["generation"]:
+                    snapshot = svc.monitor.snapshot(device_id=ws.query_params.get("device_id", ""))
+                    since = 0
+                generation = snapshot["generation"]
+                if snapshot["entries"]:
+                    since = snapshot["entries"][0]["id"]
+                # No per-viewer queues; slow viewers cannot stall publishers. Send gaps on resume.
+                await asyncio.wait_for(ws.send_json(snapshot), timeout=5)
+                try:
+                    message = await asyncio.wait_for(ws.receive(), timeout=1)
+                    if message.get("type") == "websocket.disconnect":
+                        break
+                except asyncio.TimeoutError:
+                    pass
+        except (WebSocketDisconnect, RuntimeError, asyncio.TimeoutError):
+            pass
 
     async def put_setup(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
@@ -456,11 +595,23 @@ def create_app(service: Service | None = None) -> Starlette:
         params = body.get("params") or {}
         if not isinstance(params, dict):
             raise errors.InvalidRequest("'params' must be an object")
-        result = await device.command(body["command"], params, correlation_id=body.get("correlation_id"))
+        cid = body.get("correlation_id") or uuid.uuid4().hex
+        started = time.monotonic()
+        observed = {"kind": "command", "transport": "host", "device_id": device.device_id,
+                    "correlation_id": cid, "endpoint": body["command"],
+                    "origin": request.client.host if request.client else "unknown", "destination": "Open27"}
+        svc.monitor.record({**observed, "phase": "send"}, params if body["command"] == "agent.message" else None)
+        result = await device.command(body["command"], params, correlation_id=cid)
+        svc.monitor.record({**observed, "phase": "receive", "origin": "Open27", "destination": observed["origin"],
+                            "status": result.state, "duration_ms": round((time.monotonic() - started) * 1000)},
+                           result.data if body["command"] == "agent.message" else None)
+        data: dict[str, Any] = {"command": body["command"], "state": result.state, "error": result.error}
+        if body["command"] == "agent.message":  # keep a record when an app opts into speech, memory or tools
+            chosen = {k: params[k] for k in AGENT_OPTIONS if k in params and params[k] != AGENT_OPTIONS[k][0]}
+            if chosen:
+                data["options"] = chosen
         svc.publish({"source": "open27", "topic": "command.result", "device_id": device.device_id,
-                     "correlation_id": result.correlation_id,
-                     "data": {"command": body["command"], "state": result.state, "error": result.error},
-                     "at_ms": int(time.time() * 1000)})
+                     "correlation_id": result.correlation_id, "data": data, "at_ms": int(time.time() * 1000)})
         return JSONResponse(result.to_dict())
 
     async def check(request: Request) -> Response:
@@ -511,6 +662,10 @@ def create_app(service: Service | None = None) -> Starlette:
         return JSONResponse({"providers": catalog_choices(await device.provider.catalog()),
                              "this_computer": address_toward(device.credentials.host)})
 
+    async def prompt_settings(request: Request) -> Response:
+        """Read-only: CODIE's global system prompt and which sections she builds into each request."""
+        return JSONResponse(await svc.device(request.path_params["device_id"]).provider.prompt_settings())
+
     async def provider_profile(request: Request) -> Response:
         device = svc.device(request.path_params["device_id"])
         body = await _json(request)
@@ -542,10 +697,12 @@ def create_app(service: Service | None = None) -> Starlette:
         device = svc.device(request.path_params["device_id"])
         restored = await device.provider.restore()
         await device.provider.remove_unused(svc.services)  # forget Open27 profiles the restore removed
+        if _in_charge() == "app":  # "everything back" includes CODIE running her own conversation again
+            await svc.hand_over(device, "codie", reason="restore")
         status = await device.provider.status(svc.services)
         await svc.prune_relays(device.device_id, status)
         _publish_provider(device, "restored", status)
-        return JSONResponse({"restored": restored, **status})
+        return JSONResponse({"restored": restored, **_routing(device, status)})
 
     # ----- saved services and per-job routing -----
     def _service_fields(body: dict[str, Any]) -> dict[str, Any]:
@@ -559,6 +716,8 @@ def create_app(service: Service | None = None) -> Starlette:
             out["is_app"] = bool(body["is_app"])
         if "relay" in body:
             out["relay"] = bool(body["relay"])
+        if "thinking_off" in body:
+            out["thinking_off"] = bool(body["thinking_off"])
         return out
 
     async def list_services(request: Request) -> Response:
@@ -612,6 +771,31 @@ def create_app(service: Service | None = None) -> Starlette:
             here = address_toward(svc.device(str(body["device_id"])).credentials.host)
         return JSONResponse(await check_reachable(base_url.strip(), here))
 
+    # ----- pairing with the host's own app (HOST_CONTRACT: Pairing with your own app) -----
+    def _address(body: dict[str, Any]) -> str:
+        address = body.get("address")
+        if not isinstance(address, str) or not address.strip():
+            raise errors.InvalidRequest("'address' is required")
+        return address.strip()
+
+    async def app_pairing_check(request: Request) -> Response:
+        return JSONResponse(await svc.app_pairings.check(_address(await _json(request))))
+
+    async def app_pairing_start(request: Request) -> Response:
+        body = await _json(request)
+        address = _address(body)
+        creds = svc.store.get(str(body.get("device_id") or ""))
+        if creds is None:
+            raise errors.InvalidRequest("'device_id' must be a paired device")
+        started = await svc.app_pairings.start(address, creds.device_id, friendly_name(creds.name), __version__)
+        return JSONResponse(started, status_code=201)
+
+    async def app_pairing_status(request: Request) -> Response:
+        return JSONResponse(svc.app_pairings.status(request.path_params["pairing_id"]))
+
+    async def app_pairing_cancel(request: Request) -> Response:
+        return JSONResponse(await svc.app_pairings.cancel(request.path_params["pairing_id"]))
+
     async def get_autostart(request: Request) -> Response:
         from ..shortcut import autostart_enabled
         return JSONResponse({"enabled": autostart_enabled()})
@@ -644,6 +828,17 @@ def create_app(service: Service | None = None) -> Starlette:
         return "app" if svc.settings.mode == "body" else "codie"
 
     def _routing(device: Device, status: dict[str, Any]) -> dict[str, Any]:
+        for r in status.get("routes", []):
+            # What the relay saw for this job: Language's requests are "conversation", Memory's "memory".
+            # Memory set to "same as Language" uses Language's service.
+            source = r
+            if r["capability"] == "memory" and r.get("target") == "conversation":
+                source = next((x for x in status["routes"] if x["capability"] == "llm"), {})
+            kind = {"llm": "conversation", "memory": "memory"}.get(r["capability"])
+            if kind and source.get("relay") and source.get("service_id"):
+                r["evidence"] = {"observable": True, **svc.relay_evidence.get(source["service_id"], {}).get(kind, {})}
+            elif kind:
+                r["evidence"] = {"observable": False}
         relayed = [r for r in status.get("routes", []) if r.get("relay")]
         relays = {sid: r.info() for sid, r in svc.relays.relays.items()}
         return {**status, "in_charge": _in_charge(), "proactive_suspended": device.proactive.suspended(),
@@ -708,7 +903,7 @@ def create_app(service: Service | None = None) -> Starlette:
         async def pump_device() -> None:
             if not device_id:
                 return
-            stream = svc.device(device_id).events(topics)
+            stream = svc.device(device_id).events(topics, monitor_events=False)
             try:
                 async for event in stream:
                     queue.put_nowait({"source": event.source, "topic": event.topic, "device_id": event.device_id,
@@ -786,6 +981,7 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}", guarded(unpair), methods=["DELETE"]),
         Route("/v1/devices/{device_id}/online", guarded(device_online)),
         Route("/v1/log", guarded(activity_log)),
+        Route("/v1/comms", guarded(comms), methods=["GET", "PUT", "DELETE"]),
         Route("/v1/devices/{device_id}/setup", guarded(put_setup), methods=["PUT"]),
         Route("/v1/devices/{device_id}/provider/latest-error", guarded(provider_latest_error)),
         Route("/v1/devices/{device_id}/capabilities", guarded(capabilities)),
@@ -796,26 +992,31 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}/confirmations", guarded(confirm), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider", guarded(provider_status)),
         Route("/v1/devices/{device_id}/provider/catalog", guarded(provider_catalog)),
+        Route("/v1/devices/{device_id}/prompt-settings", guarded(prompt_settings)),
         Route("/v1/devices/{device_id}/provider/profile", guarded(provider_profile), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider/apply", guarded(provider_apply), methods=["POST"]),
         Route("/v1/devices/{device_id}/provider/restore", guarded(provider_restore), methods=["POST"]),
         Route("/v1/services", guarded(list_services)),
         Route("/v1/services", guarded(create_service), methods=["POST"]),
         Route("/v1/services/{service_id}", guarded(update_service), methods=["PUT"]),
-        Route("/v1/services/{service_id}", guarded(delete_service), methods=["DELETE"]),
-        Route("/v1/devices/{device_id}/services/{service_id}/test", guarded(test_service), methods=["POST"]),
+        Route("/v1/services/{service_id}", guarded(delete_service), methods=["DELETE"]),        Route("/v1/devices/{device_id}/services/{service_id}/test", guarded(test_service), methods=["POST"]),
         Route("/v1/devices/{device_id}/routing", guarded(routing_status)),
         Route("/v1/devices/{device_id}/routing", guarded(routing_apply), methods=["POST"]),
         Route("/v1/devices/{device_id}/in-charge", guarded(set_in_charge), methods=["PUT"]),
         Route("/v1/devices/{device_id}/in-charge/heartbeat", guarded(heartbeat), methods=["POST"]),
         Route("/v1/devices/{device_id}/health", guarded(device_health)),
         Route("/v1/reachability", guarded(reachability), methods=["POST"]),
+        Route("/v1/app-pairing/check", guarded(app_pairing_check), methods=["POST"]),
+        Route("/v1/app-pairing", guarded(app_pairing_start), methods=["POST"]),
+        Route("/v1/app-pairing/{pairing_id}", guarded(app_pairing_status)),
+        Route("/v1/app-pairing/{pairing_id}", guarded(app_pairing_cancel), methods=["DELETE"]),
         Route("/v1/configurations", guarded(list_configurations)),
         Route("/v1/configurations", guarded(save_configuration), methods=["POST"]),
         Route("/v1/configurations/{config_id}", guarded(delete_configuration), methods=["DELETE"]),
         Route("/v1/autostart", guarded(get_autostart)),
         Route("/v1/autostart", guarded(put_autostart), methods=["PUT"]),
         WebSocketRoute("/v1/events", events),
+        WebSocketRoute("/v1/comms/events", comms_live),
         Mount("/", StaticFiles(directory=UI_DIR), name="ui"),
     ]
 
@@ -851,7 +1052,8 @@ def create_app(service: Service | None = None) -> Starlette:
                     log.info("log check failed: %s", exc)
                 await asyncio.sleep(svc.settings.log_interval_s)
 
-        tasks = [asyncio.create_task(every(RELAY_REFRESH_S, svc.refresh_relays, 2)),
+        tasks = [asyncio.create_task(every(2, svc.monitor_cycle, 0)),
+                 asyncio.create_task(every(RELAY_REFRESH_S, svc.refresh_relays, 2)),
                  asyncio.create_task(every(HEALTH_CHECK_S, svc.watcher.check_all, 10)),
                  asyncio.create_task(every(LEASE_CHECK_S, svc.check_leases, LEASE_CHECK_S)),
                  asyncio.create_task(log_cycle())] if svc.maintain_relays else []

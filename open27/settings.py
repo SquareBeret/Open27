@@ -134,3 +134,15 @@ class Settings:
         data = self._load()
         data["auto_fallback"] = bool(value)
         self._save(data)
+
+    @property
+    def repair_responses(self) -> bool:
+        """The opt-in maintenance response adapter (CR16). Off until the owner turns it on; then it stays on
+        across restarts until turned off (a silent reset left memory updates failing without anyone noticing)."""
+        return bool(self._load().get("repair_responses", False))
+
+    @repair_responses.setter
+    def repair_responses(self, value: bool) -> None:
+        data = self._load()
+        data["repair_responses"] = bool(value)
+        self._save(data)

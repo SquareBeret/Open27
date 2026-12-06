@@ -79,6 +79,7 @@ class DeviceClient:
         self.read_retries = read_retries
         self.clock = clock
         self.last_seen: float | None = None
+        self.observer: Callable[..., None] | None = None
         self._http = httpx.AsyncClient(base_url=f"{scheme}://{host}:{port}", timeout=timeout, transport=transport)
 
     @classmethod
@@ -126,6 +127,13 @@ class DeviceClient:
         return True
 
     # ----- core ----------------------------------------------------------
+    def observe(self, fields: dict[str, Any], payload: Any = None) -> None:
+        if self.observer is not None:
+            try:
+                self.observer(fields, payload)
+            except Exception:
+                pass  # diagnostics must never change device communication
+
     def _sign(self, method: str, full_path: str, body: bytes, payload_mode: str) -> dict[str, str]:
         creds = self.credentials
         if creds is None:
@@ -191,22 +199,45 @@ class DeviceClient:
             send_headers = dict(headers)
             if signed:
                 send_headers.update(self._sign(method, full_path, body, mode))
+            started = time.monotonic()
+            operation_id = uuid.uuid4().hex
+            observed = {"kind": "http", "transport": "http", "method": method, "endpoint": full_path,
+                        "correlation_id": correlation_id, "operation_id": operation_id, "attempt": attempt + 1,
+                        "origin": "Open27", "destination": f"{self.scheme}://{self.host}:{self.port}"}
+            # Configuration/pairing bodies can contain credentials; never preview them.
+            can_preview = "/chat/" in path or "/conversation/" in path
+            self.observe({**observed, "phase": "send", "bytes": len(body)}, json if can_preview else None)
             try:
                 extra = {"timeout": timeout} if timeout is not None else {}
                 response = await self._http.request(method, full_path, content=body or None,
                                                     headers=send_headers, params=params, **extra)
             except httpx.TimeoutException as exc:
+                self.observe({**observed, "phase": "error", "status": "timeout" if method in _READ_METHODS else "unknown",
+                              "duration_ms": round((time.monotonic() - started) * 1000), "error_type": type(exc).__name__})
                 if attempt + 1 < attempts:
                     continue
                 outcome = "" if method in _READ_METHODS else " The outcome is unknown and the request was not retried."
                 raise errors.RequestTimeout(f"No response from the device in time.{outcome}",
                                             correlation_id=correlation_id) from exc
             except httpx.TransportError as exc:
+                self.observe({**observed, "phase": "error", "status": "unreachable" if method in _READ_METHODS else "unknown",
+                              "duration_ms": round((time.monotonic() - started) * 1000), "error_type": type(exc).__name__})
                 if attempt + 1 < attempts:
                     continue
                 raise errors.DeviceOffline(f"Could not reach the device at {self.host}:{self.port}",
                                            correlation_id=correlation_id) from exc
-            return self._handle_response(response, correlation_id)
+            try:
+                result = self._handle_response(response, correlation_id)
+            except errors.Open27Error as exc:
+                self.observe({**observed, "phase": "error", "status_code": response.status_code,
+                              "status": "failed", "error_type": type(exc).__name__,
+                              "duration_ms": round((time.monotonic() - started) * 1000)})
+                raise
+            self.observe({**observed, "phase": "receive", "origin": observed["destination"], "destination": "Open27",
+                          "status_code": response.status_code, "status": "accepted" if result.accepted else "responded",
+                          "bytes": len(response.content), "duration_ms": round((time.monotonic() - started) * 1000)},
+                         result.payload if can_preview else None)
+            return result
         raise AssertionError("unreachable")
 
     def _handle_response(self, response: httpx.Response, correlation_id: str) -> Result:

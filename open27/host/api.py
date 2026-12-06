@@ -22,7 +22,9 @@ The local service (``open27 serve``) calls exactly this API.
 from __future__ import annotations
 
 import base64
+import asyncio
 import uuid
+from urllib.parse import quote
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
 
@@ -36,7 +38,7 @@ from ..provider import ProviderSetup
 from ..transport import errors
 from ..transport.client import DeviceClient
 from ..transport.events import EventStream
-from ..voice import Media, PlaybackResult, Recorder
+from ..voice import Media, PlaybackResult, Recorder, _final_state
 
 DEFAULT_TOPICS = ("chat_turn", "chat_history", "character_model")
 
@@ -154,6 +156,225 @@ async def _voice_capture(d: Device, p: dict[str, Any], cid: str):
                          "duration_ms": capture.duration_ms}, None
 
 
+_TERMINAL = {"completed", "failed", "cancelled"}
+_TURNS = "/data/user/chat/turns/"
+_UTTERANCES = "/data/user/tts/utterances/"
+# agent.message options: the first value of each is the default (silent, nothing kept, no tools).
+AGENT_OPTIONS = {"retention": ("none", "chat", "full"), "speech": ("none", "device"), "tools": ("none", "all")}
+
+
+def _unknown(data: Any, message: str, kind: str = "device") -> tuple[str, Any, dict[str, Any]]:
+    return "unknown", data, {"kind": kind, "message": message, "retryable": False}
+
+
+def _text(p: dict[str, Any], limit: int) -> str:
+    text = p.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > limit:
+        raise errors.InvalidRequest(f"'text' must contain 1-{limit} characters")
+    return text
+
+
+def _task_id(p: dict[str, Any], key: str) -> str:
+    value = p.get(key)
+    if not isinstance(value, str) or not value or len(value) > 256:
+        raise errors.InvalidRequest(f"'{key}' is required")
+    return value
+
+
+def _timeout(p: dict[str, Any], default: float) -> float:
+    value = p.get("timeout", default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 5 <= value <= 180:
+        raise errors.InvalidRequest("'timeout' must be 5-180 seconds")
+    return float(value)
+
+
+async def _current_slot(d: Device) -> int:
+    slot = (await d.body.current_slot()).get("slot_number")
+    if type(slot) is not int or not 1 <= slot <= 5:
+        raise errors.InvalidRequest("Current character slot is unavailable")
+    return slot
+
+
+def _native_request_id(d: Device, command: str, cid: str) -> str:
+    """Host correlation IDs need not be UUIDs; derive a stable native request ID (same call, same ID)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{d.device_id}:{command}:{cid}"))
+
+
+def _turn_data(turn_id: str, request_id: str | None, snapshot: dict[str, Any]) -> dict[str, Any]:
+    data = {"turn_id": turn_id, "request_id": request_id or snapshot.get("request_id"),
+            "text": str(snapshot.get("assistant_text") or "")[:16000]}
+    if snapshot.get("state") not in _TERMINAL and snapshot.get("state"):
+        data["native_state"] = snapshot["state"]
+    return data
+
+
+def _utterance_data(utterance_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    return {"utterance_id": utterance_id, "request_id": snapshot.get("request_id"), "native_state": snapshot.get("state")}
+
+
+async def _follow(read: Callable[[], Awaitable[dict[str, Any]]], snapshot: dict[str, Any], seconds: float
+                  ) -> tuple[dict[str, Any], bool | None]:
+    """Poll a native task until it is terminal. Returns (last snapshot, finished); finished is None if status was lost."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while snapshot.get("state") not in _TERMINAL:
+        if loop.time() >= deadline:
+            return snapshot, False
+        await asyncio.sleep(0.25)
+        try:
+            snapshot = await read()
+        except errors.Open27Error:
+            return snapshot, None
+    return snapshot, True
+
+
+async def _agent_message(d: Device, p: dict[str, Any], cid: str):
+    """One native CODIE text turn. Defaults: silent, no interruption, no tools, nothing kept."""
+    text = _text(p, 4000)
+    options = {}
+    for key, allowed in AGENT_OPTIONS.items():
+        value = p.get(key, allowed[0])
+        if value not in allowed:
+            raise errors.InvalidRequest(f"'{key}' must be one of: {', '.join(allowed)}")
+        options[key] = value
+    timeout = _timeout(p, 90 if options["speech"] == "device" else 35)
+    slot = await _current_slot(d)
+    request_id = _native_request_id(d, "agent.message", cid)
+    try:
+        snapshot = (await d.client.post("/data/user/chat/turns", json={
+            "request_id": request_id, "slot": slot, "input": {"type": "text", "text": text},
+            "output": {"speech": options["speech"]}, "interrupt": False,
+            "retention": options["retention"], "tools": options["tools"],
+        }, correlation_id=cid)).data or {}
+    except (errors.RequestTimeout, errors.DeviceOffline):
+        return _unknown({"request_id": request_id}, "Submission outcome unknown; message was not retried")
+    turn_id = snapshot.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        return _unknown({"request_id": request_id}, "CODIE returned no turn ID; message was not retried")
+
+    async def read() -> dict[str, Any]:
+        return (await d.client.get(_TURNS + quote(turn_id, safe=""), correlation_id=cid)).data or {}
+
+    snapshot, finished = await _follow(read, snapshot, timeout)
+    data = _turn_data(turn_id, request_id, snapshot)
+    if finished is None:
+        return _unknown(data, "Turn status unavailable; message was not retried")
+    if not finished:
+        return _unknown(data, "Turn still pending; message was not retried. Use agent.status or agent.cancel.", "timeout")
+    return snapshot["state"], data, snapshot.get("error")
+
+
+async def _agent_status(d: Device, p: dict[str, Any], cid: str):
+    """The current state of a turn this pairing created (accepted while it is still running)."""
+    turn_id = _task_id(p, "turn_id")
+    try:
+        snapshot = (await d.client.get(_TURNS + quote(turn_id, safe=""), correlation_id=cid)).data or {}
+    except errors.Unsupported:
+        return _unknown({"turn_id": turn_id}, "CODIE no longer has this turn (expired, restarted, or not ours)")
+    state = snapshot.get("state")
+    return (state if state in _TERMINAL else "accepted"), _turn_data(turn_id, None, snapshot), snapshot.get("error")
+
+
+async def _agent_cancel(d: Device, p: dict[str, Any], cid: str):
+    """Cancel a turn. Acceptance isn't proof it stopped: the result is the state actually observed."""
+    turn_id = _task_id(p, "turn_id")
+
+    async def read() -> dict[str, Any]:
+        return (await d.client.get(_TURNS + quote(turn_id, safe=""), correlation_id=cid)).data or {}
+
+    try:
+        snapshot = (await d.client.post(_TURNS + quote(turn_id, safe="") + "/cancel", correlation_id=cid)).data or {}
+    except errors.Conflict:
+        return await _agent_status(d, p, cid)  # already finished: report how
+    except errors.Unsupported:
+        return _unknown({"turn_id": turn_id}, "CODIE no longer has this turn (expired, restarted, or not ours)")
+    except (errors.RequestTimeout, errors.DeviceOffline):
+        return _unknown({"turn_id": turn_id}, "Cancel outcome unknown; it was not retried")
+    snapshot, finished = await _follow(read, snapshot, 10)
+    data = _turn_data(turn_id, None, snapshot)
+    if finished is None:
+        return _unknown(data, "Turn status unavailable after cancelling")
+    return (snapshot["state"] if finished else "accepted"), data, snapshot.get("error")
+
+
+async def _conversation_state(d: Device, p: dict[str, Any], cid: str):
+    data = (await d.client.get("/data/user/conversation/state", correlation_id=cid)).data or {}
+    return "completed", {"state": data.get("state"), "updated_at_ms": data.get("updated_at_ms")}, None
+
+
+async def _voice_say(d: Device, p: dict[str, Any], cid: str):
+    """Speak exact text in CODIE's voice: no model, nothing written to chat history."""
+    text = _text(p, 16000)
+    wait = p.get("wait", True)
+    if not isinstance(wait, bool):
+        raise errors.InvalidRequest("'wait' must be true or false")
+    timeout = _timeout(p, 60)
+    slot = await _current_slot(d)
+    request_id = _native_request_id(d, "voice.say", cid)
+    try:
+        snapshot = (await d.client.post(_UTTERANCES.rstrip("/"), json={"request_id": request_id, "slot": slot, "text": text},
+                                        correlation_id=cid)).data or {}
+    except (errors.RequestTimeout, errors.DeviceOffline):
+        return _unknown({"request_id": request_id}, "Submission outcome unknown; it was not retried")
+    utterance_id = snapshot.get("utterance_id")
+    if not isinstance(utterance_id, str) or not utterance_id:
+        return _unknown({"request_id": request_id}, "CODIE returned no utterance ID; it was not retried")
+    if not wait:
+        state = snapshot.get("state")
+        return (state if state in _TERMINAL else "accepted"), _utterance_data(utterance_id, snapshot), snapshot.get("error")
+
+    async def read() -> dict[str, Any]:
+        return (await d.client.get(_UTTERANCES + quote(utterance_id, safe=""), correlation_id=cid)).data or {}
+
+    snapshot, finished = await _follow(read, snapshot, timeout)
+    data = _utterance_data(utterance_id, snapshot)
+    if finished is None:
+        return _unknown(data, "Speech status unavailable; it was not retried")
+    return (snapshot["state"] if finished else "accepted"), data, snapshot.get("error")
+
+
+async def _voice_say_status(d: Device, p: dict[str, Any], cid: str):
+    utterance_id = _task_id(p, "utterance_id")
+    try:
+        snapshot = (await d.client.get(_UTTERANCES + quote(utterance_id, safe=""), correlation_id=cid)).data or {}
+    except errors.Unsupported:
+        return _unknown({"utterance_id": utterance_id}, "CODIE no longer has this speech task (expired, restarted, or not ours)")
+    state = snapshot.get("state")
+    return (state if state in _TERMINAL else "accepted"), _utterance_data(utterance_id, snapshot), snapshot.get("error")
+
+
+async def _voice_say_cancel(d: Device, p: dict[str, Any], cid: str):
+    utterance_id = _task_id(p, "utterance_id")
+
+    async def read() -> dict[str, Any]:
+        return (await d.client.get(_UTTERANCES + quote(utterance_id, safe=""), correlation_id=cid)).data or {}
+
+    try:
+        snapshot = (await d.client.post(_UTTERANCES + quote(utterance_id, safe="") + "/cancel", correlation_id=cid)).data or {}
+    except errors.Conflict:
+        return await _voice_say_status(d, p, cid)  # already finished: report how
+    except errors.Unsupported:
+        return _unknown({"utterance_id": utterance_id}, "CODIE no longer has this speech task (expired, restarted, or not ours)")
+    except (errors.RequestTimeout, errors.DeviceOffline):
+        return _unknown({"utterance_id": utterance_id}, "Cancel outcome unknown; it was not retried")
+    snapshot, finished = await _follow(read, snapshot, 10)
+    data = _utterance_data(utterance_id, snapshot)
+    if finished is None:
+        return _unknown(data, "Speech status unavailable after cancelling")
+    return (snapshot["state"] if finished else "accepted"), data, snapshot.get("error")
+
+
+async def _media_status(d: Device, p: dict[str, Any], cid: str):
+    """The state of a media session (e.g. after voice.play returned accepted)."""
+    session_id = _task_id(p, "session_id")
+    try:
+        session = await d.media.session(quote(session_id, safe=""))
+    except errors.Unsupported:
+        return _unknown({"session_id": session_id, "session": None}, "The session no longer exists")
+    final = _final_state(session, session_id in d.media._cancelled)
+    return final or "accepted", {"session_id": session_id, "session": session}, session.get("error")
+
+
 async def _voice_play(d: Device, p: dict[str, Any], cid: str):
     return _playback(await d.media.play(
         _b64(p, "audio_base64"), p.get("content_type", "audio/wav"), volume=p.get("volume"), muted=p.get("muted"),
@@ -189,8 +410,16 @@ async def _expression_test(d: Device, p: dict[str, Any], cid: str):
 
 
 COMMANDS: dict[str, Handler] = {
+    "agent.message": _agent_message,
+    "agent.status": _agent_status,
+    "agent.cancel": _agent_cancel,
+    "conversation.state": _conversation_state,
     "voice.capture": _voice_capture,
     "voice.play": _voice_play,
+    "voice.say": _voice_say,
+    "voice.say.status": _voice_say_status,
+    "voice.say.cancel": _voice_say_cancel,
+    "media.status": _media_status,
     "media.cancel": _media_cancel,
     "screen.image": _screen_image,
     "screen.power": _simple(lambda d, p, c: d.body.set_screen(bool(_require(p, "on")), correlation_id=c)),

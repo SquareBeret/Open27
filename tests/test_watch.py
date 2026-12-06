@@ -77,6 +77,27 @@ class WatchTests(ServiceCase):
         status = self.http.get(f"/v1/devices/{self.device_id}/routing", headers=self.auth).json()
         self.assertEqual(status["health"]["llm"]["state"], "unreachable")
 
+    def test_codie_switching_to_her_cloud_backend_is_noticed_logged_and_fixable(self):
+        for profile in self.fake.ai_profiles.values():
+            profile["credential_status"] = "valid"  # CODIE's own connection test passed (her view of 127.0.0.1 can't)
+        self.check()
+        self.assertEqual(self.fake.ai_backend, "local_harness")
+        self.fake.ai_backend = "cloud"  # as CODIE or her Lab page might do
+        status = self.http.get(f"/v1/devices/{self.device_id}/routing", headers=self.auth).json()
+        self.assertTrue(status["services_ignored"])
+        self.check(), self.check()
+        drift = [e["data"] for e in self.events if e["topic"] == "provider.backend"]
+        self.assertEqual(drift, [{"backend": "cloud", "services_ignored": True, "jobs": ["llm"], "reason": "cloud_backend"}],
+                         "logged once, not every check")
+        log = self.http.get(f"/v1/log?device_id={self.device_id}", headers=self.auth).json()
+        self.assertTrue(any("cloud backend" in e["message"] for e in log["entries"]))
+        # the page's one-click fix: apply with no route changes settles the backend again
+        fixed = self.http.post(f"/v1/devices/{self.device_id}/routing", json={"routes": {}}, headers=self.auth).json()
+        self.assertFalse(fixed["services_ignored"])
+        self.assertEqual(self.fake.ai_backend, "local_harness")
+        self.check()
+        self.assertFalse([e for e in self.events if e["topic"] == "provider.backend"][-1]["data"]["services_ignored"])
+
     def test_no_move_to_the_cloud_unless_turned_on(self):
         self.stop_server()
         self.check(), self.check(), self.check()
@@ -89,6 +110,19 @@ class WatchTests(ServiceCase):
         self.assertEqual(body["fallbacks"][0]["job"], "llm")
         self.assertNotIn("llm", body["health"])
         self.assertTrue(any(e["data"].get("fell_back") for e in self.events if e["topic"] == "route.health"))
+
+    def test_memory_falls_back_to_same_as_language_not_the_cloud(self):
+        sid = self.http.post("/v1/services", json={"provider_id": "custom_openai_compatible", "name": "Memory box",
+                                                   "base_url": "http://127.0.0.1:9/v1"}, headers=self.auth).json()["id"]
+        r = self.http.post(f"/v1/devices/{self.device_id}/routing", json={"routes": {
+            "memory": {"target": "service", "service_id": sid, "model": "sim-model"}}}, headers=self.auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.http.put("/v1/settings", json={"auto_fallback": True}, headers=self.auth)
+        self.check(), self.check()
+        body = self.check()
+        self.assertEqual(self.fake.ai_routes["pipeline_llm"]["target_type"], "conversation")
+        self.assertEqual(body["fallbacks"][0], {**body["fallbacks"][0], "job": "memory", "to": "language"})
+        self.assertEqual(self.llm_target(), "provider", "Language itself was fine and stays put")
 
     def test_codie_reporting_a_newer_error_for_the_job(self):
         self.check()

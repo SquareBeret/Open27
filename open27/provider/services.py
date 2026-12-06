@@ -42,7 +42,11 @@ from ..credentials import default_config_dir
 from ..transport import errors
 
 _PUBLIC = ("id", "name", "provider_id", "base_url", "is_app", "relay", "relay_port", "relay_address",
-           "created_at_ms", "updated_at_ms")
+           "thinking_off", "created_at_ms", "updated_at_ms")
+
+
+_THINKING_NEEDS_RELAY = ("Thinking can only be turned off for a service on this computer that CODIE reaches "
+                         "through Open27's relay")
 
 
 def is_local_address(base_url: str) -> bool:
@@ -75,6 +79,7 @@ class ServiceStore:
         data = json.loads(self.path.read_text(encoding="utf-8"))
         data.setdefault("services", {})
         data.setdefault("device_profiles", {})
+        data.setdefault("profile_sent", {})  # device -> service -> fingerprint of what was last saved on CODIE
         return data
 
     def _write(self, data: dict[str, Any]) -> None:
@@ -94,12 +99,16 @@ class ServiceStore:
     def _public(entry: dict[str, Any]) -> dict[str, Any]:
         out = {k: entry.get(k) for k in _PUBLIC}
         out["has_key"] = bool(entry.get("api_key"))
+        out["thinking_off"] = bool(entry.get("thinking_off"))
         return out
 
     # ----- services -----------------------------------------------------------
     def list(self) -> list[dict[str, Any]]:
         items = [self._public(e) for e in self._load()["services"].values()]
         return sorted(items, key=lambda s: (s.get("created_at_ms") or 0, s["id"]))
+
+    def exists(self, service_id: str) -> bool:
+        return service_id in self._load()["services"]
 
     def get(self, service_id: str) -> dict[str, Any]:
         entry = self._load()["services"].get(service_id)
@@ -108,8 +117,12 @@ class ServiceStore:
         return self._public(entry)
 
     def create(self, provider_id: str, name: str, *, base_url: str = "", api_key: str | None = None,
-               is_app: bool = False, relay: bool = False) -> dict[str, Any]:
-        """``relay=True``: CODIE reaches ``base_url`` (a server on this computer) through Open27's relay."""
+               is_app: bool = False, relay: bool = False, thinking_off: bool = False) -> dict[str, Any]:
+        """``relay=True``: CODIE reaches ``base_url`` (a server on this computer) through Open27's relay.
+
+        ``thinking_off=True`` (relayed services only): the relay asks the model not to think
+        (``reasoning_effort: "none"``) on every chat request CODIE sends it, whatever depth CODIE asked for.
+        """
         if not provider_id:
             raise errors.InvalidRequest("'provider_id' is required")
         if not (name or "").strip():
@@ -117,9 +130,11 @@ class ServiceStore:
         now = int(time.time() * 1000)
         entry = {"id": uuid.uuid4().hex[:12], "name": name.strip(), "provider_id": provider_id,
                  "base_url": (base_url or "").strip().rstrip("/"), "is_app": bool(is_app), "relay": bool(relay),
-                 "created_at_ms": now, "updated_at_ms": now}
+                 "thinking_off": bool(thinking_off), "created_at_ms": now, "updated_at_ms": now}
         if relay and not entry["base_url"]:
             raise errors.InvalidRequest("A relayed service needs the server's address on this computer")
+        if thinking_off and not relay:
+            raise errors.InvalidRequest(_THINKING_NEEDS_RELAY)
         if api_key:
             entry["api_key"] = api_key
         data = self._load()
@@ -128,7 +143,8 @@ class ServiceStore:
         return self._public(entry)
 
     def update(self, service_id: str, *, name: str | None = None, base_url: str | None = None,
-               api_key: str | None = None, is_app: bool | None = None, relay: bool | None = None) -> dict[str, Any]:
+               api_key: str | None = None, is_app: bool | None = None, relay: bool | None = None,
+               thinking_off: bool | None = None) -> dict[str, Any]:
         """Change fields that are given. ``api_key=None`` keeps the key, ``""`` removes it."""
         data = self._load()
         entry = data["services"].get(service_id)
@@ -146,6 +162,11 @@ class ServiceStore:
             entry["relay"] = bool(relay)
             if not relay:
                 entry.pop("relay_address", None)
+                entry["thinking_off"] = False
+        if thinking_off is not None:
+            if thinking_off and not entry.get("relay"):
+                raise errors.InvalidRequest(_THINKING_NEEDS_RELAY)
+            entry["thinking_off"] = bool(thinking_off)
         if api_key is not None:
             if api_key:
                 entry["api_key"] = api_key
@@ -198,16 +219,23 @@ class ServiceStore:
         """``{service_id: device profile id}`` for Open27's own profiles on one device."""
         return dict(self._load()["device_profiles"].get(device_id, {}))
 
-    def remember_profile(self, device_id: str, service_id: str, profile_id: str) -> None:
+    def remember_profile(self, device_id: str, service_id: str, profile_id: str, sent: str | None = None) -> None:
         data = self._load()
         data["device_profiles"].setdefault(device_id, {})[service_id] = profile_id
+        if sent is not None:
+            data["profile_sent"].setdefault(device_id, {})[service_id] = sent
         self._write(data)
+
+    def sent_fingerprint(self, device_id: str, service_id: str) -> str | None:
+        """Fingerprint of the profile Open27 last saved on CODIE for this service (address, name, jobs, key)."""
+        return self._load()["profile_sent"].get(device_id, {}).get(service_id)
 
     def forget_profile(self, device_id: str, profile_id: str) -> None:
         data = self._load()
         mapping = data["device_profiles"].get(device_id, {})
         for sid in [s for s, p in mapping.items() if p == profile_id]:
             mapping.pop(sid)
+            data["profile_sent"].get(device_id, {}).pop(sid, None)
         self._write(data)
 
     # ----- saved configurations -------------------------------------------------
@@ -232,15 +260,21 @@ class ServiceStore:
             raise errors.InvalidRequest("'routes' must name at least one job")
         clean: dict[str, Any] = {}
         for job, r in routes.items():
-            if job not in ("llm", "vlm", "asr", "tts") or not isinstance(r, dict):
-                raise errors.InvalidRequest("jobs must be some of llm, vlm, asr, tts")
+            if job not in ("llm", "vlm", "asr", "tts", "memory") or not isinstance(r, dict):
+                raise errors.InvalidRequest("jobs must be some of llm, vlm, asr, tts, memory")
             if r.get("target") == "cloud":
                 clean[job] = {"target": "cloud"}
+            elif r.get("target") == "language" and job == "memory":
+                clean[job] = {"target": "language"}
             elif r.get("target") == "service" and r.get("service_id"):
                 clean[job] = {"target": "service", "service_id": str(r["service_id"]),
                               "model": str(r.get("model") or ""), "voice": str(r.get("voice") or "")}
+                if isinstance(r.get("options"), dict) and r["options"]:
+                    clean[job]["options"] = {str(k): v for k, v in r["options"].items()
+                                             if isinstance(v, (str, int, float, bool))}
             else:
-                raise errors.InvalidRequest("each job's 'target' must be 'cloud' or 'service' with a 'service_id'")
+                raise errors.InvalidRequest("each job's 'target' must be 'cloud' or 'service' with a 'service_id'"
+                                            " ('language' is also allowed for memory)")
         now = int(time.time() * 1000)
         entry = {"id": uuid.uuid4().hex[:12], "name": name.strip(), "routes": clean, "orchestrator": orchestrator,
                  "created_at_ms": now}

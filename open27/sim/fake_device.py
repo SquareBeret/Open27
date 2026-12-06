@@ -9,8 +9,8 @@
 It implements pairing, LocalHMAC verification (timestamp window, nonce reuse,
 body hash, payload mode, revoked credentials, session expiry), the body-mode
 endpoints (recording, media sessions, proactive config, character, lights,
-screen, animation, morph, expression), the events WebSocket, and failure
-injection. It runs in-process:
+screen, animation, morph, expression), native text turns, conversation state
+and standalone speech, the events WebSocket, and failure injection. It runs in-process:
 
 * HTTP: pass ``device.transport()`` to :class:`open27.DeviceClient`
   (an ``httpx.MockTransport``);
@@ -360,6 +360,7 @@ class FakeDevice:
         }))
         self._register_body_routes()
         self._register_ai_routes()
+        self._register_chat_routes()
 
     def _bootstrap(self, rq: SimRequest) -> tuple[int, Any]:
         return _ok({"user_id": self.user_id, "language": "en", "ai_language": "en", "device_logged_in": self.logged_in})
@@ -448,6 +449,7 @@ class FakeDevice:
         self.expression_owner = ""
         self.expression_tests: list[str] = []
         self._init_ai_state()
+        self._init_chat_state()
 
     def _new_load_generation(self) -> None:
         self.load_generation = uuid.uuid4().hex
@@ -512,6 +514,184 @@ class FakeDevice:
         r("GET", "/data/user/character/model/expression-bindings", lambda rq: _ok(self._expression_state()))
         r("POST", "/data/user/character/model/expression-bindings", self._expression_post)
 
+    # ----- native turns, conversation state and standalone speech ---------
+    # Turns and utterances advance one step per status read. ``chat_mode`` /
+    # ``utterance_mode``: complete | fail | hang. What a turn leaves behind follows
+    # its ``retention``: none keeps nothing, chat keeps history, full also adds a
+    # memory card. Utterances never touch history.
+    def _init_chat_state(self) -> None:
+        self.conversation_state = "Idle"
+        self.turns: dict[str, dict[str, Any]] = {}
+        self.utterances: dict[str, dict[str, Any]] = {}
+        self.task_requests: dict[str, tuple[str, str, str]] = {}  # request_id -> (kind, content key, task id)
+        self.chat_history: list[dict[str, Any]] = []
+        self.memory_cards: list[dict[str, Any]] = []
+        self.chat_mode = "complete"
+        self.utterance_mode = "complete"
+        self.turn_steps = 2
+        self.utterance_steps = 2
+
+    def _register_chat_routes(self) -> None:
+        r = self.route
+        r("GET", "/data/user/conversation/state", lambda rq: _ok({"state": self.conversation_state,
+                                                                  "updated_at_ms": int(self.clock() * 1000)}))
+        r("POST", "/data/user/chat/turns", self._create_turn)
+        r("GET", "/data/user/chat/turns/{turn_id}", self._get_turn)
+        r("POST", "/data/user/chat/turns/{turn_id}/cancel", self._cancel_turn)
+        r("POST", "/data/user/tts/utterances", self._create_utterance)
+        r("GET", "/data/user/tts/utterances/{utterance_id}", self._get_utterance)
+        r("POST", "/data/user/tts/utterances/{utterance_id}/cancel", self._cancel_utterance)
+
+    def _task_stamp(self) -> int:
+        return int(self.clock() * 1000)
+
+    def _reuse(self, kind: str, request_id: Any, key: str) -> tuple[int, Any] | str | None:
+        """An existing task for this request ID (200), a 409 for changed content, or None for a new one."""
+        try:
+            uuid.UUID(str(request_id))
+        except ValueError:
+            return 400, _error("INVALID_INPUT", "request_id must be a UUID")
+        seen = self.task_requests.get(str(request_id))
+        if seen is None:
+            return None
+        if seen[0] != kind or seen[1] != key:
+            return 409, _error("REQUEST_ID_CONFLICT", "request_id was used with different content")
+        return seen[2]
+
+    def _create_turn(self, rq: SimRequest) -> tuple[int, Any]:
+        b = rq.json or {}
+        inp, out = b.get("input") or {}, b.get("output") or {}
+        text = str(inp.get("text") or "").strip()
+        if inp.get("type") != "text" or not 1 <= len(text) <= 16000:
+            return 400, _error("INVALID_INPUT", "text input needs 1-16000 characters")
+        if out.get("speech") not in ("none", "device", "client") or b.get("retention", "full") not in ("full", "chat", "none") \
+                or b.get("tools", "all") not in ("all", "none"):
+            return 400, _error("INVALID_INPUT", "unsupported output, retention or tools value")
+        if b.get("slot") != self.slot:
+            return 409, _error("SLOT_MISMATCH", "slot is not the current slot")
+        key = json.dumps(b, sort_keys=True)
+        found = self._reuse("turn", b.get("request_id"), key)
+        if isinstance(found, tuple):
+            return found
+        if isinstance(found, str):
+            return _ok(self._public(self.turns[found]))
+        turn_id = "turn_" + uuid.uuid4().hex[:12]
+        busy = self.conversation_state != "Idle" and not b.get("interrupt", True)
+        self.turns[turn_id] = {
+            "turn_id": turn_id, "request_id": b["request_id"], "slot": self.slot, "input_type": "text",
+            "output": {"speech": out["speech"]}, "state": "failed" if busy else "queued", "assistant_text": "",
+            "transcript": None, "input_complete": True, "user_chat_ids": [], "assistant_chat_ids": [], "version": 1,
+            "error": {"code": "DEVICE_BUSY", "message": "Device is busy", "retryable": True} if busy else None,
+            "created_at_ms": self._task_stamp(), "updated_at_ms": self._task_stamp(),
+            "_text": text, "_retention": b.get("retention", "full"), "_tools": b.get("tools", "all"), "_steps": 0,
+        }
+        self.task_requests[str(b["request_id"])] = ("turn", key, turn_id)
+        return 202, {"success": True, "data": self._public(self.turns[turn_id])}
+
+    def _finish_turn(self, turn: dict[str, Any]) -> None:
+        reply = "Sim reply to: " + turn["_text"][:200]
+        turn.update(state="completed", assistant_text=reply)
+        if turn["_retention"] in ("chat", "full"):
+            self.chat_history += [{"role": "user", "content": turn["_text"], "turn_id": turn["turn_id"]},
+                                  {"role": "assistant", "content": reply, "turn_id": turn["turn_id"]}]
+        if turn["_retention"] == "full":
+            self.memory_cards.append({"title": "Sim memory", "source_turn": turn["turn_id"]})
+        self.conversation_state = "Idle"
+
+    def _get_turn(self, rq: SimRequest) -> tuple[int, Any]:
+        turn = self.turns.get(rq.params["turn_id"])
+        if turn is None:
+            return 404, _error("NOT_FOUND", "Unknown turn")
+        if turn["state"] == "cancelling":
+            turn["state"] = "cancelled"
+            self.conversation_state = "Idle"
+        elif turn["state"] not in ("completed", "failed", "cancelled") and self.chat_mode != "hang":
+            turn["_steps"] += 1
+            if turn["_steps"] < self.turn_steps:
+                talking = turn["output"]["speech"] == "device" and turn["_steps"] > 1
+                turn["state"] = "responding" if talking else "thinking"
+                self.conversation_state = "Talking" if talking else "Thinking"
+            elif self.chat_mode == "fail":
+                turn.update(state="failed", error={"code": "PROVIDER_ERROR", "message": "Simulated failure", "retryable": False})
+                self.conversation_state = "Idle"
+            else:
+                self._finish_turn(turn)
+        turn["version"] += 1
+        turn["updated_at_ms"] = self._task_stamp()
+        return _ok(self._public(turn))
+
+    def _cancel_turn(self, rq: SimRequest) -> tuple[int, Any]:
+        turn = self.turns.get(rq.params["turn_id"])
+        if turn is None:
+            return 404, _error("NOT_FOUND", "Unknown turn")
+        if turn["state"] in ("completed", "failed"):
+            return 409, _error("INVALID_TURN_STATE", "Turn already finished")
+        if turn["state"] in ("cancelling", "cancelled"):
+            return _ok(self._public(turn))
+        turn["state"] = "cancelling"
+        return 202, {"success": True, "data": self._public(turn)}
+
+    def _create_utterance(self, rq: SimRequest) -> tuple[int, Any]:
+        b = rq.json or {}
+        if set(b) - {"request_id", "slot", "text"}:
+            return 400, _error("INVALID_INPUT", "unknown fields")
+        text = str(b.get("text") or "").strip()
+        if not 1 <= len(text) <= 16000:
+            return 400, _error("INVALID_INPUT", "text needs 1-16000 characters")
+        if b.get("slot") != self.slot:
+            return 409, _error("SLOT_MISMATCH", "slot is not the current slot")
+        key = json.dumps(b, sort_keys=True)
+        found = self._reuse("utterance", b.get("request_id"), key)
+        if isinstance(found, tuple):
+            return found
+        if isinstance(found, str):
+            return _ok(self._public(self.utterances[found]))
+        if self.conversation_state != "Idle":
+            return 409, _error("DEVICE_BUSY", "Device is busy", retryable=True)
+        utterance_id = "utt_" + uuid.uuid4().hex[:12]
+        self.utterances[utterance_id] = {
+            "utterance_id": utterance_id, "request_id": b["request_id"], "slot": self.slot, "text": text,
+            "state": "queued", "error": None, "version": 1, "created_at_ms": self._task_stamp(),
+            "updated_at_ms": self._task_stamp(), "_steps": 0,
+        }
+        self.task_requests[str(b["request_id"])] = ("utterance", key, utterance_id)
+        return 202, {"success": True, "data": self._public(self.utterances[utterance_id])}
+
+    def _get_utterance(self, rq: SimRequest) -> tuple[int, Any]:
+        u = self.utterances.get(rq.params["utterance_id"])
+        if u is None:
+            return 404, _error("NOT_FOUND", "Unknown utterance")
+        if u["state"] == "cancelling":
+            u["state"] = "cancelled"
+            self.conversation_state = "Idle"
+        elif u["state"] not in ("completed", "failed", "cancelled") and self.utterance_mode != "hang":
+            u["_steps"] += 1
+            if u["_steps"] < self.utterance_steps:
+                u["state"] = "playing"
+                self.conversation_state = "Talking"
+            elif self.utterance_mode == "fail":
+                u.update(state="failed", error={"code": "TTS_FAILED", "message": "Simulated failure", "retryable": False})
+                self.conversation_state = "Idle"
+            else:
+                u["state"] = "completed"
+                self.conversation_state = "Idle"
+        u["version"] += 1
+        u["updated_at_ms"] = self._task_stamp()
+        return _ok(self._public(u))
+
+    def _cancel_utterance(self, rq: SimRequest) -> tuple[int, Any]:
+        u = self.utterances.get(rq.params["utterance_id"])
+        if u is None:
+            return 404, _error("NOT_FOUND", "Unknown utterance")
+        if rq.body:
+            return 400, _error("INVALID_INPUT", "body must be empty")
+        if u["state"] in ("completed", "failed"):
+            return 409, _error("INVALID_TURN_STATE", "Utterance already finished")
+        if u["state"] in ("cancelling", "cancelled"):
+            return _ok(self._public(u))
+        u["state"] = "cancelling"
+        return 202, {"success": True, "data": self._public(u)}
+
     # ----- AI configuration (your own AI model) ------------------------------
     def _init_ai_state(self) -> None:
         self.ai_backend = "cloud"
@@ -525,11 +705,32 @@ class FakeDevice:
         self.ai_profiles: dict[str, dict[str, Any]] = {}
         self.ai_profile_keys: dict[str, str] = {}  # write-only: never returned
         self.ai_last_error: dict[str, Any] = {}
+        self.ai_route_writes: list[tuple[str, dict[str, Any]]] = []  # every route PUT, for tests
+        self.ai_prompt_writes: list[str] = []  # Open27 must never write these
         # What a simulated model server answers; a base URL containing one of
         # ``unreachable_hosts`` behaves like a server CODIE can't reach.
         self.provider_models = ["sim-model", "sim-small"]
         self.unreachable_hosts = ["localhost", "127.0.0.1", "unreachable"]
         fmts = lambda llm: {"llm": llm, "vlm": llm}  # noqa: E731
+        both = ["openai_responses", "openai_chat_completions"]
+        tokens = lambda f: {"key": "max_output_tokens", "capability": "llm", "api_formats": f, "min": 1}  # noqa: E731
+        effort = lambda f, c=("low", "medium", "high"): {"key": "reasoning_effort", "capability": "llm", "api_formats": f,  # noqa: E731
+                                                          "choices": list(c)}
+        search = lambda f: {"key": "web_search", "capability": "llm", "api_formats": f, "value_type": "boolean"}  # noqa: E731
+        # route_options as the real device lists them (December 2026)
+        self.ai_route_options = {
+            "qwen": [tokens(["openai_chat_completions"]), effort(["openai_chat_completions"], ("none", "low", "medium", "high")),
+                     {"key": "speed", "capability": "tts", "api_formats": ["qwen_realtime_tts"], "min": 0.5, "max": 2},
+                     search(["openai_chat_completions"])],
+            "custom_openai_compatible": [tokens(both), effort(both),
+                                         {"key": "speed", "capability": "tts", "api_formats": ["openai_audio_speech"], "min": 0.25, "max": 4},
+                                         search(["openai_responses"])],
+            "xai": [tokens(both), effort(both), search(["openai_responses"])],
+            "openai": [tokens(both), effort(both),
+                       {"key": "speed", "capability": "tts", "api_formats": ["openai_audio_speech"], "min": 0.25, "max": 4},
+                       search(["openai_responses"])],
+            "anthropic": [tokens(["anthropic_messages"])],
+        }
         self.ai_catalog = [
             # Like the real device: Qwen has an editable address (region) and sorts before "Custom".
             {"id": "qwen", "display_name": "Alibaba Cloud (Qwen)", "capabilities": ["asr", "vlm", "llm", "tts"],
@@ -551,13 +752,20 @@ class FakeDevice:
              "capability_formats": fmts(["anthropic_messages"]), "default_api_formats": {"llm": "anthropic_messages", "vlm": "anthropic_messages"},
              "default_base_url": "https://api.anthropic.com/v1", "editable_base_url": False, "status": "supported"},
         ]
+        for entry in self.ai_catalog:
+            entry["route_options"] = self.ai_route_options.get(entry["id"], [])
+        self.ai_system_prompt = ""
+        self.ai_prompt_settings = {k: True for k in ("about_me", "background_model", "character", "conversation_rules",
+                                                     "dialogue_state", "diary", "historical_visual", "history", "memory",
+                                                     "music", "rendered_visual", "rolling_summary", "runtime", "tools")}
+        self.ai_prompt_settings["system_prompt"] = False
 
     def _register_ai_routes(self) -> None:
         r = self.route
         r("GET", "/data/user/ai/backend", lambda rq: _ok({
             "active_state": "Busy" if self.conversation_active else "Idle", "architecture": self.ai_architecture,
             "backend": self.ai_backend, "can_switch_now": not self.conversation_active, "local_harness": "available",
-            "local_harness_block_key": "", "local_harness_ready": True, "switch_block_key": ""}))
+            "local_harness_block_key": self._harness_block(), "local_harness_ready": not self._harness_block(), "switch_block_key": ""}))
         r("POST", "/data/user/ai/backend/switch", self._ai_switch_backend)
         r("POST", "/data/user/ai/architecture", self._ai_architecture)
         r("GET", "/data/user/ai/capability-routes", lambda rq: _ok(copy.deepcopy(list(self.ai_routes.values()))))
@@ -569,6 +777,18 @@ class FakeDevice:
         r("DELETE", "/data/user/ai/provider-profiles/{id}", self._ai_delete_profile)
         r("POST", "/data/user/ai/provider-profiles/{id}/test", self._ai_test_profile)
         r("GET", "/data/user/ai/provider-errors/latest", lambda rq: _ok(copy.deepcopy(self.ai_last_error)))
+        r("GET", "/data/user/ai/system-prompt", lambda rq: _ok({"system_prompt": self.ai_system_prompt}))
+        r("PUT", "/data/user/ai/system-prompt", self._ai_set_system_prompt)
+        r("GET", "/data/user/ai/prompt-settings", lambda rq: _ok(copy.deepcopy(self.ai_prompt_settings)))
+        r("PUT", "/data/user/ai/prompt-settings", self._ai_set_prompt_settings)
+
+    def _harness_block(self) -> str:
+        """Like the real device: the local brain isn't ready while a routed profile's credential isn't tested valid."""
+        for route in self.ai_routes.values():
+            profile = self.ai_profiles.get(route.get("profile_id") or "") if route.get("target_type") == "provider" else None
+            if profile is not None and profile.get("credential_status") != "valid":
+                return "AI_PROVIDER_CREDENTIAL_UNTESTED"
+        return ""
 
     def _ai_busy(self) -> tuple[int, Any] | None:
         return (409, _error("CONVERSATION_ACTIVE", "A conversation is active", retryable=True)) if self.conversation_active else None
@@ -591,21 +811,47 @@ class FakeDevice:
         self.ai_architecture = arch
         return _ok({"architecture": arch})
 
+    AI_ROUTE_CAPABILITIES = ("realtime_conversation", "live_conversation", "asr", "vlm", "llm", "tts",
+                             "live_backend", "live_llm", "pipeline_llm", "realtime_llm")
+
     def _ai_set_route(self, rq: SimRequest) -> tuple[int, Any]:
         cap = rq.params["capability"]
-        if cap not in self.ai_routes:
-            return 400, _error("INVALID_INPUT", "unknown capability")
+        if cap not in self.AI_ROUTE_CAPABILITIES:
+            return 400, _error("AI_PROVIDER_INVALID_CAPABILITY", "unknown capability")
         if busy := self._ai_busy():
             return busy
         body = rq.json or {}
         if body.get("target_type") == "provider" and body.get("profile_id") not in self.ai_profiles:
             return 400, _error("INVALID_INPUT", "unknown provider profile")
-        route = self.ai_routes[cap]
+        if body.get("target_type") == "conversation" and cap not in ("pipeline_llm", "realtime_llm", "live_llm"):
+            return 400, _error("AI_PROVIDER_INVALID_BODY", "target_type conversation is only for maintenance routes")
+        if "options_json" in body:
+            try:
+                if not isinstance(json.loads(body["options_json"] or "{}"), dict):
+                    raise ValueError
+            except ValueError:
+                return 400, _error("AI_PROVIDER_INVALID_OPTIONS", "options_json must be a JSON object")
+        route = self.ai_routes.setdefault(cap, {"capability": cap, "target_type": "company_cloud", "profile_id": "", "api_format": "",
+                                                "model": "", "voice": "", "options_json": "{}"})
+        # Fields left out keep their value (the safe assumption for the real device), including options.
         for f in ("target_type", "profile_id", "api_format", "model", "voice", "options_json"):
             if f in body:
                 route[f] = body[f]
+        if isinstance(body.get("options"), dict):  # options overrides options_json when supplied
+            route["options_json"] = json.dumps(body["options"], separators=(",", ":"))
         route["updated_at"] = formatdate(self.clock(), usegmt=True)
+        self.ai_route_writes.append((cap, copy.deepcopy(body)))
         return _ok(copy.deepcopy(route))
+
+    def _ai_set_system_prompt(self, rq: SimRequest) -> tuple[int, Any]:
+        self.ai_prompt_writes.append("system-prompt")
+        self.ai_system_prompt = str((rq.json or {}).get("system_prompt") or "")
+        return _ok({"system_prompt": self.ai_system_prompt})
+
+    def _ai_set_prompt_settings(self, rq: SimRequest) -> tuple[int, Any]:
+        self.ai_prompt_writes.append("prompt-settings")
+        self.ai_prompt_settings.update({k: bool(v) for k, v in (rq.json or {}).items()})
+        return _ok(copy.deepcopy(self.ai_prompt_settings))
 
     def _ai_profile_body(self, rq: SimRequest, profile: dict[str, Any]) -> None:
         body = rq.json or {}
@@ -1034,3 +1280,80 @@ class FakeEventHub:
         for socket in list(self.sockets):
             socket._drop()
         self.sockets.clear()
+
+class FakePairingApp:
+    """An app on this computer that follows the pairing contract (HOST_CONTRACT: Pairing with your own app).
+
+    Use ``transport`` as the host's ``app_transport``. ``answer`` decides what the app's user does with a
+    request: ``"approve"``, ``"deny"``, ``"expire"`` or ``None`` (leave it pending). ``shape`` breaks one
+    reply on purpose: ``"discovery"``, ``"version"``, ``"redirect"`` or ``"base_url"``.
+    """
+
+    def __init__(self, *, answer: str | None = "approve", shape: str | None = None, name: str = "Fixture App",
+                 base_url: str = "http://127.0.0.1:8000/relay/v1", expires_in_s: float = 30, has_pairing: bool = True) -> None:
+        self.answer, self.shape, self.name, self.base_url = answer, shape, name, base_url
+        self.expires_in_s, self.has_pairing = expires_in_s, has_pairing
+        self.requests: dict[str, dict[str, Any]] = {}
+        self.received: list[dict[str, Any]] = []   # request bodies, as the app saw them
+        self.issued: list[str] = []                # keys handed out by collect
+        self.collects = 0
+        self.cancelled: list[str] = []
+        self.transport = httpx.MockTransport(self.handle)
+
+    @staticmethod
+    def _reply(status: int, body: Any) -> httpx.Response:
+        return httpx.Response(status, json=body)
+
+    def _refuse(self, status: int, code: str, message: str) -> httpx.Response:
+        return self._reply(status, {"error": {"code": code, "message": message}})
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path, method = request.url.path, request.method
+        if path == "/.well-known/open27-pairing" and method == "GET":
+            if not self.has_pairing:
+                return httpx.Response(404, text="Not found")
+            if self.shape == "redirect":
+                return httpx.Response(302, headers={"location": "http://example.com/"})
+            if self.shape == "discovery":
+                return self._reply(200, {"hello": "world"})
+            version = 2 if self.shape == "version" else 1
+            return self._reply(200, {"open27_pairing": version, "app_name": self.name, "requests": "/pair/v1/requests"})
+        if path == "/pair/v1/requests" and method == "POST":
+            body = json.loads(request.content or b"{}")
+            self.received.append(body)
+            if any(r["state"] == "pending" for r in self.requests.values()):
+                return self._refuse(409, "busy", "Another pairing request is waiting for approval")
+            request_id = secrets.token_urlsafe(16)
+            state = {"approve": "approved", "deny": "denied", "expire": "expired"}.get(self.answer or "", "pending")
+            self.requests[request_id] = {"state": state, "verifier": body.get("verifier"), "collected": False,
+                                         "body": body}
+            return self._reply(202, {"request_id": request_id, "expires_in_s": self.expires_in_s, "poll_after_s": 0})
+        match = re.fullmatch(r"/pair/v1/requests/([^/]+)(/collect)?", path)
+        if not match or match.group(1) not in self.requests:
+            return self._refuse(404, "not_found", "No such pairing request")
+        entry = self.requests[match.group(1)]
+        if method == "GET" and not match.group(2):
+            reply = {"state": entry["state"]}
+            if entry["state"] == "denied":
+                reply["reason"] = "The user said no"
+            return self._reply(200, reply)
+        body = json.loads(request.content or b"{}")
+        if method == "DELETE" and not match.group(2):
+            if body.get("verifier") != entry["verifier"]:
+                return self._refuse(403, "verifier", "That isn't the requester's verifier")
+            entry["state"] = "cancelled"
+            self.cancelled.append(match.group(1))
+            return self._reply(200, {"cancelled": True})
+        if method == "POST" and match.group(2):
+            self.collects += 1
+            if body.get("verifier") != entry["verifier"]:
+                entry["state"] = "ended"
+                return self._refuse(403, "verifier", "That isn't the requester's verifier")
+            if entry["state"] != "approved" or entry["collected"]:
+                return self._refuse(410, "gone", "This pairing was already collected or has ended")
+            entry["collected"] = True
+            key = secrets.token_hex(32)
+            self.issued.append(key)
+            base_url = "http://203.0.113.5:8000/relay/v1" if self.shape == "base_url" else self.base_url
+            return self._reply(200, {"key": key, "base_url": base_url, "service_name": self.name})
+        return self._refuse(405, "method", "Not allowed")

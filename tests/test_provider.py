@@ -142,6 +142,17 @@ class BackendTests(ProviderCase):
         self.assertEqual(privacy(routes, [], "local_harness")["jobs"]["llm"], "local")
         self.assertEqual(privacy(routes, [], "cloud")["jobs"]["llm"], "code27")
 
+    async def test_privacy_counts_a_job_routed_to_your_app_as_the_apps(self):
+        from open27.provider.harness import privacy
+        lan = "http://192.168.1.20:8000/v1"
+        local_jobs = [{"capability": c, "target": "provider", "base_url": lan} for c in ("asr", "tts", "vlm")]
+        app = {"capability": "llm", "target": "provider", "base_url": lan, "is_app": True}
+        p = privacy(local_jobs + [app], [], "local_harness")
+        self.assertEqual((p["jobs"]["llm"], p["level"]), ("app", "app"))  # not claimed "local" just because of its address
+        self.assertEqual(p["background_connections"], "not_controlled")
+        mixed = privacy(local_jobs[:2] + [{"capability": "vlm", "target": "company_cloud"}, app], [], "local_harness")
+        self.assertEqual(mixed["level"], "partial")
+
     async def test_backend_follows_the_routes(self):
         from open27.provider import ServiceStore
         services = ServiceStore(Path(self.tmp.name) / "services.json")
@@ -198,7 +209,9 @@ class PerJobRoutingTests(ProviderCase):
         self.assertNotEqual(routes["llm"]["profile_id"], routes["vlm"]["profile_id"])
         self.assertEqual(len(self.device.ai_profiles), 2)
         self.assertEqual(self.device.ai_profile_keys[routes["vlm"]["profile_id"]], KEY, "key sent to the device")
-        self.assertEqual(status["privacy"], {"level": "partial", "jobs": {"asr": "code27", "llm": "local", "tts": "code27", "vlm": "outside"}})
+        self.assertEqual({k: status["privacy"][k] for k in ("level", "jobs")},
+                         {"level": "partial", "jobs": {"asr": "code27", "llm": "local", "tts": "code27", "vlm": "outside",
+                                                       "memory": "local"}})  # Memory: same as Language
         self.assertEqual(self.device.ai_routes["llm"]["api_format"], "openai_chat_completions")
 
         self.assertTrue(await self.setup.restore())
@@ -246,11 +259,11 @@ class PerJobRoutingTests(ProviderCase):
             {"llm": {"target": "service", "service_id": "missing", "model": "x"}},
             {"realtime_llm": {"target": "cloud"}},
             {"llm": {"target": "elsewhere"}},
-            {},
         ]
         for routes in bad:
             with self.assertRaises(errors.InvalidRequest, msg=routes):
                 await self.setup.apply_routes(routes, services)
+        await self.setup.apply_routes({}, services)  # no jobs: only settles the backend, and only after Open27 applied
         self.assertEqual(self.device_state(), before)
         self.assertFalse(self.setup.applied(), "no backup taken for refused requests")
 
@@ -268,3 +281,189 @@ class PerJobRoutingTests(ProviderCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeRoutingTests(ProviderCase):
+    """CR18: conversation mode, the Memory job, route options and privacy covering every route in use."""
+
+    def make_services(self):
+        from open27.provider import ServiceStore
+        self.services = ServiceStore(Path(self.tmp.name) / "services.json")
+        self.local = self.services.create("custom_openai_compatible", "Ollama", base_url=LAN_URL)
+        self.bigger = self.services.create("custom_openai_compatible", "Big Ollama", base_url="http://192.168.1.30:11434/v1")
+        self.cloud = self.services.create("openai", "GPT", api_key=KEY)
+        return self.services
+
+    async def test_applying_keeps_codies_local_brain_ready(self):
+        """Saving a profile with its key leaves it untested, and CODIE won't use it until her test passes."""
+        services = self.make_services()
+        route = {"llm": {"target": "service", "service_id": self.local["id"], "model": "sim-small"}}
+        status = await self.setup.apply_routes(route, services)
+        self.assertTrue(status["local_harness_ready"])
+        self.assertFalse(status["services_ignored"])
+        pid = services.profiles_for(self.setup.device_key)[self.local["id"]]
+        self.assertEqual(self.device.ai_profiles[pid]["credential_status"], "valid")
+        # applying the same thing again doesn't save the profile (which would make it untested)
+        self.device.ai_profiles[pid]["display_name"] = "marker"
+        await self.setup.apply_routes(route, services)
+        self.assertEqual(self.device.ai_profiles[pid]["display_name"], "marker", "unchanged profile not re-saved")
+        # untested by something else (e.g. CODIE's Lab page): status says so, and the no-change apply tests it again
+        self.device.ai_profiles[pid]["credential_status"] = "untested"
+        status = await self.setup.status(services)
+        self.assertTrue(status["services_ignored"])
+        self.assertEqual(status["services_ignored_reason"], "AI_PROVIDER_CREDENTIAL_UNTESTED")
+        status = await self.setup.apply_routes({}, services)
+        self.assertFalse(status["services_ignored"])
+        # a changed key is sent again
+        services.update(self.local["id"], api_key="new-key")
+        await self.setup.apply_routes(route, services)
+        self.assertEqual(self.device.ai_profile_keys[pid], "new-key")
+
+    async def test_thinking_off_is_kept_by_open27_for_a_relayed_server(self):
+        """CODIE's catalog has no "off", so it stays out of her route and the relay sends reasoning_effort none."""
+        services = self.make_services()
+        relayed = services.create("custom_openai_compatible", "Ollama here", base_url="http://127.0.0.1:11434/v1", relay=True)
+        services.set_relay(relayed["id"], "192.168.1.20:11435", 11435)
+        route = {"target": "service", "service_id": relayed["id"], "model": "qwen3:14b"}
+        status = await self.setup.apply_routes({"llm": {**route, "options": {"reasoning_effort": "off", "max_output_tokens": 800}}}, services)
+        self.assertEqual(self.device.ai_routes["llm"]["options_json"], '{"max_output_tokens":800}')
+        self.assertTrue(services.get(relayed["id"])["thinking_off"])
+        llm = next(r for r in status["routes"] if r["capability"] == "llm")
+        self.assertEqual(llm["options"], {"max_output_tokens": 800, "reasoning_effort": "off"})
+        effort = next(c for c in llm["controls"] if c["key"] == "reasoning_effort")
+        self.assertEqual(effort["choices"][0], "off")
+        # a new model without options keeps it; choosing a depth again turns it back on
+        await self.setup.apply_routes({"llm": {**route, "model": "qwen3:8b"}}, services)
+        self.assertTrue(services.get(relayed["id"])["thinking_off"])
+        await self.setup.apply_routes({"llm": {**route, "options": {"reasoning_effort": "low"}}}, services)
+        self.assertFalse(services.get(relayed["id"])["thinking_off"])
+        self.assertEqual(self.device.ai_routes["llm"]["options_json"], '{"reasoning_effort":"low"}')
+        # only a server behind the relay can have it
+        with self.assertRaisesRegex(Exception, "relay"):
+            await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "m",
+                                                   "options": {"reasoning_effort": "off"}}}, services)
+
+    def full_state(self):
+        return (self.device.ai_backend, self.device.ai_architecture,
+                {k: {f: v[f] for f in ("target_type", "profile_id", "api_format", "model", "voice", "options_json")}
+                 for k, v in self.device.ai_routes.items()}, sorted(self.device.ai_profiles))
+
+    async def test_memory_defaults_to_same_as_language_and_inherits_privacy(self):
+        services = self.make_services()
+        status = await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "sim-model"}}, services)
+        routes = {r["capability"]: r for r in status["routes"]}
+        self.assertEqual(routes["memory"]["target"], "conversation")
+        self.assertEqual(routes["memory"]["native"], "pipeline_llm")
+        self.assertEqual(status["privacy"]["jobs"]["memory"], "local")
+        self.assertEqual(status["architecture"], "chained")
+        self.assertTrue(status["editable"])
+        self.assertEqual(status["architecture_name"], "Speech Pipeline")
+
+    async def test_memory_on_cloud_makes_privacy_partial(self):
+        services = self.make_services()
+        local = {"target": "service", "service_id": self.local["id"], "model": "sim-model"}
+        status = await self.setup.apply_routes({"llm": local, "vlm": local, "asr": local, "tts": local}, services)
+        self.assertEqual(status["privacy"]["level"], "private", "memory follows Language, so everything stays local")
+        status = await self.setup.apply_routes({"memory": {"target": "cloud"}}, services)
+        self.assertEqual(self.device.ai_routes["pipeline_llm"]["target_type"], "company_cloud")
+        self.assertEqual(status["privacy"]["level"], "partial")
+        self.assertEqual(status["privacy"]["jobs"]["memory"], "code27")
+        self.assertIn("memory", status["uses_code27_cloud"])
+
+    async def test_memory_on_its_own_service_then_exact_restore(self):
+        services = self.make_services()
+        before = self.full_state()
+        status = await self.setup.apply_routes({
+            "llm": {"target": "service", "service_id": self.local["id"], "model": "sim-small"},
+            "memory": {"target": "service", "service_id": self.bigger["id"], "model": "sim-model"}}, services)
+        memory = {r["capability"]: r for r in status["routes"]}["memory"]
+        self.assertEqual(memory["target"], "provider")
+        self.assertEqual(memory["service_name"], "Big Ollama")
+        self.assertEqual(self.device.ai_routes["pipeline_llm"]["api_format"], "openai_chat_completions")
+        self.assertIn(memory["profile_id"], self.device.ai_profiles, "a profile used only by Memory is kept")
+        status = await self.setup.apply_routes({"memory": {"target": "language"}}, services)
+        self.assertEqual(self.device.ai_routes["pipeline_llm"]["target_type"], "conversation")
+        self.assertNotIn(memory["profile_id"], self.device.ai_profiles, "unused again, so removed")
+        await self.setup.restore()
+        self.assertEqual(self.full_state(), before)
+
+    async def test_options_are_set_kept_and_cleared_on_purpose(self):
+        services = self.make_services()
+        await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "sim-model",
+                                               "options": {"reasoning_effort": "low", "max_output_tokens": 512}}}, services)
+        self.assertEqual(self.device.ai_routes["llm"]["options_json"], '{"reasoning_effort":"low","max_output_tokens":512}')
+        status = await self.setup.status(services)
+        llm = {r["capability"]: r for r in status["routes"]}["llm"]
+        self.assertEqual(llm["options"], {"reasoning_effort": "low", "max_output_tokens": 512})
+        self.assertEqual({c["key"] for c in llm["controls"]}, {"max_output_tokens", "reasoning_effort"},
+                         "web_search needs the responses format, which Open27 doesn't use for local servers")
+        # Same service, new model, no options given: kept
+        await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "sim-small"}}, services)
+        self.assertIn('"reasoning_effort":"low"', self.device.ai_routes["llm"]["options_json"])
+        # Another service: starts without
+        await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.bigger["id"], "model": "sim-model"}}, services)
+        self.assertEqual(self.device.ai_routes["llm"]["options_json"], "{}")
+        # Every write said what the options are
+        self.assertTrue(all("options_json" in body for cap, body in self.device.ai_route_writes))
+
+    async def test_invalid_options_are_refused_before_any_write(self):
+        services = self.make_services()
+        for options in ({"reasoning_effort": "none"}, {"web_search": True}, {"max_output_tokens": 0},
+                        {"max_output_tokens": 1.5}, {"temperature": 0.2}):
+            with self.subTest(options=options), self.assertRaises(errors.InvalidRequest):
+                await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "sim-model",
+                                                       "options": options}}, services)
+        self.assertEqual(self.device.ai_route_writes, [])
+        self.assertFalse(self.setup.applied(), "no backup either: nothing was changed")
+
+    async def test_language_target_is_only_for_memory(self):
+        services = self.make_services()
+        with self.assertRaises(errors.InvalidRequest):
+            await self.setup.apply_routes({"llm": {"target": "language"}}, services)
+
+    async def test_other_conversation_modes_are_read_only(self):
+        services = self.make_services()
+        self.device.ai_architecture = "live"
+        status = await self.setup.status(services)
+        self.assertFalse(status["editable"])
+        self.assertEqual(status["architecture_name"], "Speech model + reasoning backend")
+        self.assertNotIn("memory", {r["capability"] for r in status["routes"]}, "live keeps Memory in live_llm, not stored yet")
+        self.assertTrue(any(r["capability"] == "pipeline_llm" for r in status["native_routes"]))
+        with self.assertRaises(errors.InvalidRequest) as caught:
+            await self.setup.apply_routes({"llm": {"target": "cloud"}}, services)
+        self.assertIn("Speech Pipeline", caught.exception.message)
+        self.assertEqual(self.device.ai_route_writes, [])
+        self.assertFalse(self.setup.applied())
+
+    async def test_restore_puts_options_back_and_removes_added_ones(self):
+        services = self.make_services()
+        self.device.ai_routes["tts"]["options_json"] = '{"speed":1.5}'  # set by the owner on CODIE's own page
+        before = self.full_state()
+        await self.setup.apply_routes({"tts": {"target": "service", "service_id": self.cloud["id"], "model": "tts-1"},
+                                       "llm": {"target": "service", "service_id": self.local["id"], "model": "sim-model",
+                                               "options": {"reasoning_effort": "high"}}}, services)
+        self.assertEqual(self.device.ai_routes["tts"]["options_json"], "{}")
+        await self.setup.restore()
+        self.assertEqual(self.full_state(), before)
+
+    async def test_prompt_settings_are_read_only(self):
+        self.device.ai_system_prompt = "Be brief."
+        settings = await self.setup.prompt_settings()
+        self.assertEqual(settings["system_prompt"], "Be brief.")
+        self.assertFalse(settings["sections"]["system_prompt"])
+        self.assertTrue(settings["sections"]["memory"])
+        self.assertEqual(self.device.ai_prompt_writes, [])
+
+
+class CatalogChoicesTests(unittest.TestCase):
+    def test_controls_per_job_follow_the_format_open27_uses(self):
+        from open27.provider import catalog_choices
+        from open27.sim import FakeDevice
+
+        choices = {c["id"]: c for c in catalog_choices(FakeDevice().ai_catalog)}
+        local = choices["custom_openai_compatible"]["controls"]
+        self.assertEqual({c["key"] for c in local["llm"]}, {"max_output_tokens", "reasoning_effort"})
+        self.assertEqual(local["memory"], local["llm"])
+        self.assertEqual([c["key"] for c in local["tts"]], ["speed"])
+        self.assertIn("none", next(c for c in choices["qwen"]["controls"]["llm"] if c["key"] == "reasoning_effort")["choices"])
+        self.assertEqual(set(choices["xai"]["controls"]), {"llm", "vlm", "memory"}, "no voice job, so no voice controls")
