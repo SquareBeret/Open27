@@ -54,7 +54,7 @@ SAMPLING_RANGES = {"temperature": (0.0, 2.0), "top_p": (0.0, 1.0),
 
 _THINKING_NEEDS_RELAY = ("Thinking can only be turned off for a service on this computer that CODIE reaches "
                          "through Open27's relay")
-_SETTINGS_NEED_RELAY = ("Sampling settings and speakable replies only work for a service on this computer that CODIE "
+_SETTINGS_NEED_RELAY = ("Sampling settings only work for a service on this computer that CODIE "
                         "reaches through Open27's relay")
 
 
@@ -156,7 +156,6 @@ class ServiceStore:
         relayed = bool(entry.get("relay"))
         out["job_settings"] = settings if relayed else {job: {} for job in REQUEST_JOBS}
         out["thinking_off"] = relayed and bool(settings["llm"].get("thinking_off"))  # Language's, as before
-        out["speakable_replies"] = relayed and entry.get("speakable_replies", True) is not False
         return out
 
     # ----- services -----------------------------------------------------------
@@ -175,13 +174,13 @@ class ServiceStore:
 
     def create(self, provider_id: str, name: str, *, base_url: str = "", api_key: str | None = None,
                is_app: bool = False, relay: bool = False, thinking_off: bool = False,
-               job_settings: dict[str, Any] | None = None, speakable_replies: bool | None = None) -> dict[str, Any]:
+               job_settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """``relay=True``: CODIE reaches ``base_url`` (a server on this computer) through Open27's relay.
 
         ``thinking_off=True`` (relayed services only): the relay asks the model not to think
         (``reasoning_effort: "none"``) on every chat request CODIE sends it, whatever depth CODIE asked for:
-        both jobs. ``job_settings`` sets thinking and sampling per job (see ``merge_job_settings``);
-        ``speakable_replies`` (default on) removes emoji and markdown markers from conversation replies.
+        both jobs. ``job_settings`` sets thinking and sampling per job (see ``merge_job_settings``). Speakable replies
+        is one Open27 setting (CR26), not a service field.
         """
         if not provider_id:
             raise errors.InvalidRequest("'provider_id' is required")
@@ -195,12 +194,10 @@ class ServiceStore:
             raise errors.InvalidRequest("A relayed service needs the server's address on this computer")
         if thinking_off and not relay:
             raise errors.InvalidRequest(_THINKING_NEEDS_RELAY)
-        if (job_settings or speakable_replies is not None) and not relay:
+        if job_settings and not relay:
             raise errors.InvalidRequest(_SETTINGS_NEED_RELAY)
         settings = {job: ({"thinking_off": True} if thinking_off else {}) for job in REQUEST_JOBS}
         entry["job_settings"] = merge_job_settings(settings, job_settings) if job_settings else settings
-        if speakable_replies is not None:
-            entry["speakable_replies"] = bool(speakable_replies)
         if api_key:
             entry["api_key"] = api_key
         data = self._load()
@@ -210,8 +207,7 @@ class ServiceStore:
 
     def update(self, service_id: str, *, name: str | None = None, base_url: str | None = None,
                api_key: str | None = None, is_app: bool | None = None, relay: bool | None = None,
-               thinking_off: bool | None = None, job_settings: dict[str, Any] | None = None,
-               speakable_replies: bool | None = None) -> dict[str, Any]:
+               thinking_off: bool | None = None, job_settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Change fields that are given. ``api_key=None`` keeps the key, ``""`` removes it.
 
         ``thinking_off`` sets both jobs; ``job_settings`` changes only the jobs and fields it names.
@@ -232,7 +228,6 @@ class ServiceStore:
             entry["relay"] = bool(relay)
             if not relay:
                 entry.pop("relay_address", None)
-                entry.pop("speakable_replies", None)
                 entry["job_settings"] = {job: {} for job in REQUEST_JOBS}
         entry["job_settings"] = job_settings_of(entry)  # a service saved with one thinking_off moves to per job
         entry.pop("thinking_off", None)
@@ -245,10 +240,6 @@ class ServiceStore:
             if not entry.get("relay"):
                 raise errors.InvalidRequest(_SETTINGS_NEED_RELAY)
             entry["job_settings"] = merge_job_settings(job_settings_of(entry), job_settings)
-        if speakable_replies is not None:
-            if not entry.get("relay"):
-                raise errors.InvalidRequest(_SETTINGS_NEED_RELAY)
-            entry["speakable_replies"] = bool(speakable_replies)
         if api_key is not None:
             if api_key:
                 entry["api_key"] = api_key
@@ -257,6 +248,21 @@ class ServiceStore:
         entry["updated_at_ms"] = int(time.time() * 1000)
         self._write(data)
         return self._public(entry)
+
+    def take_legacy_speakable(self) -> list[bool]:
+        """Speakable replies as relayed services stored it before CR26 (``True`` when never set), removing the old
+        field. Read once, to set Open27's single switch."""
+        data = self._load()
+        found, changed = [], False
+        for entry in data["services"].values():
+            if entry.get("relay"):
+                found.append(entry.get("speakable_replies", True) is not False)
+            if "speakable_replies" in entry:
+                entry.pop("speakable_replies")
+                changed = True
+        if changed:
+            self._write(data)
+        return found
 
     def delete(self, service_id: str) -> bool:
         """Forget a service. Its device profiles are removed from CODIE at the next apply or restore."""

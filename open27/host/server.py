@@ -136,7 +136,10 @@ class Service:
         self.activity = ActivityLog(Path(self.store.path).parent / "activity.jsonl")
         self.monitor = Monitor(Path(self.store.path).parent / "comms.json")
         self.monitor.secrets.add(self.settings.token)
-        if self.settings.repair_responses:  # the owner's choice, kept across restarts
+        legacy = self.services.take_legacy_speakable()  # CR26: Speakable moved from each service to one setting
+        if not self.settings.speakable_set:
+            self.settings.speakable_replies = not legacy or any(legacy)  # off only if every relayed service had it off
+        if self.settings.repair_responses:  # on unless the owner turned it off, kept across restarts
             self.monitor.configure(repair=True)
         self.monitor_tasks: dict[str, asyncio.Task[Any]] = {}
         self.online_state: dict[str, bool] = {}  # device id -> did it answer last time we asked
@@ -233,7 +236,7 @@ class Service:
             service = self.services.get(service_id)
         except errors.Open27Error:
             return None
-        out: dict[str, Any] = {"speakable": bool(service.get("speakable_replies"))}
+        out: dict[str, Any] = {"speakable": self.settings.speakable_replies}  # one switch for all of Open27 (CR26)
         for job, settings in (service.get("job_settings") or {}).items():
             job_options = {k: v for k, v in settings.items() if k != "thinking_off"}
             if settings.get("thinking_off"):
@@ -394,7 +397,8 @@ def create_app(service: Service | None = None) -> Starlette:
                              "token_hint": svc.settings.token[:7] + "…" + svc.settings.token[-4:],
                              "can_restart": svc.restart is not None, "can_stop": svc.stop is not None,
                              "auto_fallback": svc.settings.auto_fallback, "log_interval_s": svc.settings.log_interval_s,
-                             **_build_info()})
+                             "speakable_replies": svc.settings.speakable_replies,
+                             "repair_responses": svc.settings.repair_responses, **_build_info()})
 
     async def shutdown(request: Request) -> Response:
         if svc.stop is None:
@@ -409,7 +413,12 @@ def create_app(service: Service | None = None) -> Starlette:
         return JSONResponse({"restarting": True, "pid": os.getpid()})
 
     async def put_settings(request: Request) -> Response:
+        if request.method == "GET":
+            return JSONResponse(_settings_body())
         body = await _json(request)
+        for key in ("speakable_replies", "repair_responses"):
+            if key in body and not isinstance(body[key], bool):
+                raise errors.InvalidRequest(f"'{key}' must be true or false")
         if "mode" in body:
             try:
                 svc.settings.mode = body["mode"]
@@ -424,8 +433,20 @@ def create_app(service: Service | None = None) -> Starlette:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise errors.InvalidRequest("'log_interval_s' must be a whole number of seconds, at least 1")
             svc.settings.log_interval_s = value
-        return JSONResponse({"mode": svc.settings.mode, "auto_fallback": svc.settings.auto_fallback,
-                             "log_interval_s": svc.settings.log_interval_s})
+        if "speakable_replies" in body:
+            svc.settings.speakable_replies = body["speakable_replies"]
+        if "repair_responses" in body:
+            _set_repair(body["repair_responses"])
+        return JSONResponse(_settings_body())
+
+    def _settings_body() -> dict[str, Any]:
+        return {"mode": svc.settings.mode, "auto_fallback": svc.settings.auto_fallback,
+                "log_interval_s": svc.settings.log_interval_s, "speakable_replies": svc.settings.speakable_replies,
+                "repair_responses": svc.settings.repair_responses}
+
+    def _set_repair(on: bool) -> None:
+        svc.settings.repair_responses = on
+        svc.monitor.configure(repair=on)
 
     # ----- devices and pairing -----
     async def list_devices(request: Request) -> Response:
@@ -464,7 +485,7 @@ def create_app(service: Service | None = None) -> Starlette:
             if not body or set(body) - {"enabled", "content", "repair"} or any(type(v) is not bool for v in body.values()):
                 raise errors.InvalidRequest("Use boolean 'enabled', 'content' and/or 'repair' settings")
             svc.monitor.configure(**body)
-            if "repair" in body:
+            if "repair" in body:  # older callers; Settings uses PUT /v1/settings repair_responses
                 svc.settings.repair_responses = body["repair"]
         q = request.query_params
         try:
@@ -734,8 +755,6 @@ def create_app(service: Service | None = None) -> Starlette:
             out["relay"] = bool(body["relay"])
         if "thinking_off" in body:
             out["thinking_off"] = bool(body["thinking_off"])
-        if "speakable_replies" in body:
-            out["speakable_replies"] = bool(body["speakable_replies"])
         if body.get("job_settings") is not None:
             out["job_settings"] = body["job_settings"]  # validated by the service store
         return out
@@ -760,6 +779,8 @@ def create_app(service: Service | None = None) -> Starlette:
         sid = request.path_params["service_id"]
         fields = _service_fields(body)
         current = svc.services.get(sid)
+        if "speakable_replies" in body:  # older callers: Speakable is one Open27 setting since CR26
+            svc.settings.speakable_replies = bool(body["speakable_replies"])
         if current["provider_id"] == LOCAL_SERVER and not fields.get("is_app", current.get("is_app")) and fields.get("base_url"):
             fields["base_url"] = with_api_path(fields["base_url"])
         if "base_url" in fields or fields.get("relay") is False:  # the relay starts again (or not) at the next test/apply
@@ -989,7 +1010,7 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/index.html", index),
         Route("/v1/health", health),
         Route("/v1/service", guarded(service_info)),
-        Route("/v1/settings", guarded(put_settings), methods=["PUT"]),
+        Route("/v1/settings", guarded(put_settings), methods=["GET", "PUT"]),
         Route("/v1/shutdown", guarded(shutdown), methods=["POST"]),
         Route("/v1/restart", guarded(restart), methods=["POST"]),
         Route("/v1/devices", guarded(list_devices)),

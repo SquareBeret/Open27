@@ -137,12 +137,30 @@ class Settings:
 
     @property
     def repair_responses(self) -> bool:
-        """The opt-in maintenance response adapter (CR16). Off until the owner turns it on; then it stays on
-        across restarts until turned off (a silent reset left memory updates failing without anyone noticing)."""
-        return bool(self._load().get("repair_responses", False))
+        """The maintenance response adapter (CR16): puts CODIE's memory updates back in the form she asked for
+        when a model gets the shape wrong. On by default (CR26), so nobody has to find it before memory works;
+        an explicit off is kept across restarts."""
+        return self._load().get("repair_responses", True) is not False
 
     @repair_responses.setter
     def repair_responses(self, value: bool) -> None:
         data = self._load()
         data["repair_responses"] = bool(value)
+        self._save(data)
+
+    @property
+    def speakable_set(self) -> bool:
+        """Whether Speakable replies has been stored here yet (before CR26 it lived on each service)."""
+        return "speakable_replies" in self._load()
+
+    @property
+    def speakable_replies(self) -> bool:
+        """Open27's relay takes emoji and markdown out of conversation replies on the way back to CODIE, for every
+        service reached through the relay. One switch for all of Open27, on by default."""
+        return self._load().get("speakable_replies", True) is not False
+
+    @speakable_replies.setter
+    def speakable_replies(self, value: bool) -> None:
+        data = self._load()
+        data["speakable_replies"] = bool(value)
         self._save(data)

@@ -23,6 +23,7 @@ from open27.credentials import CredentialStore
 from open27.diagnostics import tone
 from open27.host.api import Device
 from open27.host.server import Service, create_app
+from open27.provider.services import ServiceStore
 from open27.settings import Settings
 from open27.sim import FakeDevice
 from open27.transport import discovery
@@ -394,9 +395,26 @@ class NativeRoutingServiceTests(ServiceCase):
                                headers=self.auth)
         self.assertEqual(body.status_code, 200, body.text)
         self.assertEqual(svc._request_options(sid)["memory"], {"temperature": 0.2, "reasoning_effort": "none"})
-        self.assertFalse(svc._request_options(sid)["speakable"])
+        self.assertFalse(svc._request_options(sid)["speakable"], "the old service field still sets the one switch")
+        self.assertFalse(svc.settings.speakable_replies)
         bad = self.http.put(f"/v1/services/{sid}", json={"job_settings": {"llm": {"temperature": 9}}}, headers=self.auth)
         self.assertEqual(bad.status_code, 400)
+
+    def test_settings_carry_speakable_and_repair_with_defaults_on(self):
+        body = self.http.get("/v1/settings", headers=self.auth).json()
+        self.assertTrue(body["speakable_replies"])
+        self.assertTrue(body["repair_responses"], "repair is on until the owner turns it off (CR26)")
+        self.assertEqual(self.http.get("/v1/settings").status_code, 401)
+        bad = self.http.put("/v1/settings", json={"speakable_replies": "no", "auto_fallback": True}, headers=self.auth)
+        self.assertEqual(bad.status_code, 400)
+        self.assertFalse(self.http.get("/v1/settings", headers=self.auth).json()["auto_fallback"], "nothing written on a bad body")
+        body = self.http.put("/v1/settings", json={"speakable_replies": False, "repair_responses": False}, headers=self.auth).json()
+        self.assertFalse(body["speakable_replies"])
+        self.assertFalse(body["repair_responses"])
+        self.assertFalse(self.http.get("/v1/comms", headers=self.auth).json()["repair"], "the relay's repair follows the setting")
+        svc = self.app.state.service
+        sid = svc.services.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
+        self.assertFalse(svc._request_options(sid)["speakable"])
 
 
 class RelayServiceTests(ServiceCase):
@@ -493,6 +511,36 @@ class RelayServiceTests(ServiceCase):
             self.assertEqual(self.http.put("/v1/autostart", json={"enabled": "yes"}, headers=self.auth).status_code, 400)
         finally:
             shortcut.autostart_path = saved
+
+
+class SpeakableMigrationTests(unittest.TestCase):
+    """CR26: Speakable replies moved from each relayed service to one Open27 setting."""
+
+    def migrate(self, stored):
+        rig = Rig()
+        self.addCleanup(rig.close)
+        services = ServiceStore(Path(rig.tmp.name) / "services.json")
+        for i, value in enumerate(stored):
+            sid = services.create("custom_openai_compatible", f"Server {i}", base_url=f"http://127.0.0.1:{1000 + i}/v1",
+                                  relay=True)["id"]
+            if value is not None:
+                data = services._load()
+                data["services"][sid]["speakable_replies"] = value
+                services._write(data)
+        service = rig.service()
+        service.monitor.close()  # stop its writer thread before the folder is removed
+        return rig.settings.speakable_replies, services
+
+    def test_off_only_when_every_relayed_service_had_it_off(self):
+        self.assertFalse(self.migrate([False, False])[0])
+        self.assertTrue(self.migrate([False, None])[0])
+        self.assertTrue(self.migrate([False, True])[0])
+        self.assertTrue(self.migrate([])[0])
+
+    def test_runs_once(self):
+        on, services = self.migrate([False])
+        self.assertFalse(on)
+        self.assertEqual(services.take_legacy_speakable(), [True], "the old field was removed")
 
 
 class ConfigurationServiceTests(ServiceCase):

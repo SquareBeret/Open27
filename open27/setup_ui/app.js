@@ -89,6 +89,7 @@
     { id: "anthropic", name: "Anthropic (Claude)", capabilities: ["llm", "vlm"], default_base_url: "https://api.anthropic.com/v1", editable_base_url: false, key: "required" },
     { id: "openai", name: "OpenAI", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "https://api.openai.com/v1", editable_base_url: false, key: "required" },
     { id: "xai", name: "xAI (Grok)", capabilities: ["llm", "vlm"], default_base_url: "https://api.x.ai/v1", editable_base_url: false, key: "required" }];
+  var MOCK_SETTINGS = { speakable_replies: true, repair_responses: true, auto_fallback: false, log_interval_s: 30 };
   var MOCK_SERVICES = [
     { id: "s-ollama", name: "Ollama on my PC", provider_id: "custom_openai_compatible", base_url: "http://192.168.1.20:11434/v1", is_app: false, has_key: false },
     { id: "s-grok", name: "Grok", provider_id: "xai", base_url: "", is_app: false, has_key: true }];
@@ -177,7 +178,6 @@
     cancelAppPairing: function (pid) { return api("DELETE", "/v1/app-pairing/" + pid); },
     autostart: function () { return api("GET", "/v1/autostart"); },
     setAutostart: function (on) { return api("PUT", "/v1/autostart", { enabled: on }); },
-    setAutoFallback: function (on) { return api("PUT", "/v1/settings", { auto_fallback: on }); },
     configurations: function () { return api("GET", "/v1/configurations"); },
     saveConfiguration: function (body) { return api("POST", "/v1/configurations", body); },
     deleteConfiguration: function (id) { return api("DELETE", "/v1/configurations/" + id); },
@@ -185,9 +185,13 @@
     setSetup: function (id, finished) { return api("PUT", "/v1/devices/" + id + "/setup", { finished: finished }); },
     log: function (id, since) { return api("GET", "/v1/log?device_id=" + encodeURIComponent(id) + "&limit=200&since=" + (since || 0)); },
     setLogInterval: function (n) { return api("PUT", "/v1/settings", { log_interval_s: n }); },
+    settings: function () { return api("GET", "/v1/settings"); },
+    putSettings: function (body) { return api("PUT", "/v1/settings", body); },
     health: function () { return fetch("/v1/health", { cache: "no-store" }).then(function (r) { return r.json(); }); }
   } : {
-    service: function () { return wait(50, { address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }); },
+    service: function () { return wait(50, Object.assign({ address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }, MOCK_SETTINGS)); },
+    settings: function () { return wait(50, Object.assign({}, MOCK_SETTINGS)); },
+    putSettings: function (body) { Object.assign(MOCK_SETTINGS, body); return wait(150, Object.assign({}, MOCK_SETTINGS)); },
     devices: function () { return wait(50, []); },
     discover: function () { return wait(600, { devices: [{ host: "192.168.1.42", port: 8081, name: "CODIE", firmware: "261125204", logged_in: true }] }); },
     probe: function (host, port) { return wait(300, { host: host, port: port, logged_in: true }); },
@@ -215,7 +219,6 @@
       var svc = MOCK_SERVICES.filter(function (x) { return x.id === sid; })[0];
       if (body.name !== undefined) { svc.name = body.name; svc.base_url = body.base_url || ""; svc.is_app = !!body.is_app; }
       if (body.api_key) svc.has_key = true;
-      if (body.speakable_replies !== undefined) svc.speakable_replies = !!body.speakable_replies;
       if (body.job_settings) {  // per field, like the server: a value sets it, null removes it
         svc.job_settings = svc.job_settings || {};
         Object.keys(body.job_settings).forEach(function (job) {
@@ -282,7 +285,6 @@
     cancelAppPairing: function () { mockPairAt = 0; return wait(100, { state: "cancelled" }); },
     autostart: function () { return wait(50, { enabled: false }); },
     setAutostart: function (on) { return wait(150, { enabled: on }); },
-    setAutoFallback: function (on) { return wait(150, { auto_fallback: on }); },
     configurations: function () { return wait(50, { configurations: MOCK_CONFIGS }); },
     saveConfiguration: function (body) { var c = Object.assign({ id: "c" + Date.now(), problems: {} }, body); MOCK_CONFIGS.push(c); return wait(100, c); },
     deleteConfiguration: function (id) { MOCK_CONFIGS = MOCK_CONFIGS.filter(function (c) { return c.id !== id; }); return wait(100, { deleted: true }); },
@@ -317,11 +319,12 @@
         '<span class="hex-node">' + mark + "</span>" +
         '<span class="text"><span class="label">' + s.title + '</span><span class="sub">' + s.sub + "</span></span></button></li>";
     }).join("");
-    $("#diagnostic-shortcuts").innerHTML = '<p class="eyebrow">Diagnostics</p>' +
-      [["tests", "Testing"], ["comms", "Comms"], ["errors", "Errors / activity"]].map(function (item) {
-        return '<button class="btn ghost" type="button" data-diagnostic="' + item[0] + '"' +
-          (!data.deviceId ? ' disabled' : '') + (state.diag && (state.diagSection || "tests") === item[0] ? ' aria-current="page"' : '') + '>' + item[1] + '</button>';
-      }).join("");
+    var shortcut = function (item) {
+      return '<button class="btn ghost" type="button" data-diagnostic="' + item[0] + '"' +
+        (!data.deviceId && item[0] !== "settings" ? ' disabled' : '') + (state.diag && (state.diagSection || "tests") === item[0] ? ' aria-current="page"' : '') + '>' + item[1] + '</button>';
+    };
+    $("#diagnostic-shortcuts").innerHTML = '<p class="eyebrow">Open27</p>' + shortcut(["settings", "Settings"]) +
+      '<p class="eyebrow">Diagnostics</p>' + [["tests", "Testing"], ["errors", "Activity"], ["comms", "Communications"]].map(shortcut).join("");
   }
 
   function header(i, title, lede) {
@@ -608,6 +611,7 @@
   }
 
   function diagView() {
+    if (state.diagSection === "settings") return settingsView();
     var groups = [];
     FEATURE_TESTS.forEach(function (t) { if (groups.indexOf(t.group) < 0) groups.push(t.group); });
     NO_TEST.forEach(function (n) { if (groups.indexOf(n.group) < 0) groups.push(n.group); });
@@ -619,20 +623,20 @@
     var legend = '<div class="row ft-legend">' + ["ok", "fail", "unknown", "na"].map(function (s) {
       return '<span class="row" style="gap:6px">' + indicator(s) + '<span class="muted small">' + STATUS_LABEL[s] + "</span></span>";
     }).join("") + "</div>";
-    var errPanel = '<div class="row comms-tabs" role="tablist" aria-label="Diagnostic logs">' +
-      '<button class="btn' + (data.comms.tab === "errors" ? ' primary' : '') + '" role="tab" aria-selected="' + (data.comms.tab === "errors") + '" data-act="diag-errors">Errors / activity</button>' +
-      '<button class="btn' + (data.comms.tab === "comms" ? ' primary' : '') + '" role="tab" aria-selected="' + (data.comms.tab === "comms") + '" data-act="diag-comms">Comms</button></div>' +
-      (data.comms.tab === "comms" ? commsPanel() : logPanel());
+    // CR26: each log has one page of its own (sidebar: Testing, Activity, Communications); Testing embeds none.
     if (state.diagSection && state.diagSection !== "tests") {
-      return '<div><p class="eyebrow">Diagnostics</p><h1>' + (data.comms.tab === "comms" ? "Communications" : "Errors / activity") + '</h1></div>' +
-        messages() + offlineNotice() + errPanel;
+      var comms = data.comms.tab === "comms";
+      return '<div><p class="eyebrow">Diagnostics</p><h1>' + (comms ? "Communications" : "Activity") + '</h1><p class="lede">' +
+        (comms ? "Every message Open27 handled, with what's being recorded at the top." : "What Open27 saw happen, and the errors CODIE reported.") + "</p></div>" +
+        messages() + offlineNotice() + (comms ? recordingPanel() + commsPanel() : logPanel());
     }
     return '<div><p class="eyebrow">Testing &amp; diagnostics</p><h1>Test ' + esc((data.device && data.device.name) || "CODIE") + '</h1><p class="lede">' +
       "Run any test as often as you like. Each one puts back what it changed, except switching character. Your answers are remembered for this device.</p></div>" +
       messages() + offlineNotice() +
       '<div class="panel"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Feature Test</h2>' + legend + "</div>" +
       rows + "</div></div>" +
-      '<h2 style="margin:0">Diagnostics</h2>' + autoPanel(true) + errPanel +
+      autoPanel(true) +
+      '<p class="muted small" style="margin:0">What happened is under Activity; every message Open27 handled is under Communications.</p>' +
       '<div class="row"><button class="btn primary" type="button" data-act="diag-close">Back to dashboard</button></div>';
   }
 
@@ -670,13 +674,7 @@
     return '<div class="panel"><div class="panel-body stack"><div><h2 style="margin:0">Communications</h2>' +
       '<p class="muted small">Shows traffic handled by Open27. Direct CODIE internet traffic is not observed.</p>' +
       '<p id="comms-status" class="small" role="status">' + esc(commsStatus()) + '</p></div>' +
-      '<div class="row comms-controls"><button class="btn" data-act="comms-pause">' + (C.paused ? "Resume view" : "Pause view") + '</button>' +
-      '<button class="btn" data-act="comms-collect">' + (C.enabled ? "Stop collection" : "Start collection") + '</button>' +
-      '<button class="btn" data-act="comms-clear">Clear history</button></div>' +
-      '<label class="row check-row"><input type="checkbox" data-comms="content"' + (C.content ? ' checked' : '') + '> Capture message content (opt-in)</label>' +
-      '<p class="muted small">Content may include private conversations and tool arguments. Sanitized previews are kept locally until cleared or displaced by newer records. Credentials and media are omitted. Content capture resets on restart; disabling it keeps existing history. JSON and streamed replies are captured only on Open27 relays, including CodieAnswers when routed through one.</p>' +
-      '<label class="row check-row"><input type="checkbox" data-comms="repair"' + (C.repair ? ' checked' : '') + '> Repair maintenance response formats (opt-in)</label>' +
-      '<p class="muted small">Only required memory and dialogue-state tool calls are eligible. Plain JSON must match the requested schema; ambiguous output stays unchanged. Bounded JSON and streamed replies, no retries. Applies to Open27 provider relays and stays on, across restarts, until you turn it off. Content capture is separate.</p>' +
+      '<div class="row comms-controls"><button class="btn" data-act="comms-pause">' + (C.paused ? "Resume view" : "Pause view") + '</button></div>' +
       '<div class="row comms-controls"><label>Type <select class="input" data-comms="kind">' +
       [["", "All types"], ["command", "Host commands"], ["http", "Device HTTP"], ["event", "Device events"], ["relay", "Provider relay"], ["adapter", "Response checks"], ["lifecycle", "Collection"]].map(function (x) {
         return '<option value="' + x[0] + '"' + (C.kind === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join("") + '</select></label>' +
@@ -687,6 +685,18 @@
       '<div id="comms-rows" class="comms-list">' + commsRows() + '</div>' +
       '<details><summary>Relay totals (aggregate, not message counts)</summary><pre id="comms-relays" class="mono">' + esc(JSON.stringify(C.relays, null, 2)) + '</pre></details>' +
       '<p class="muted small">Expand a record for identifiers and available content. Host commands and their HTTP attempts are separate records linked by correlation ID. Device events may have no matching ID. Caller addresses identify a peer, not a verified app.</p></div></div>';
+  }
+  // CR26: every recording switch in one place. CR24's traffic capture joins here.
+  function recordingPanel() {
+    var C = data.comms;
+    return '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Recording</h2>' +
+      '<p class="muted small" style="margin:0">What Open27 keeps about the traffic it handles, from least to most. All of it stays on this computer.</p>' +
+      '<div class="row comms-controls"><button class="btn" data-act="comms-collect">' + (C.enabled ? "Stop collection" : "Start collection") + '</button>' +
+      '<button class="btn" data-act="comms-clear">Clear history</button>' +
+      '<span class="muted small">Message records: who talked to whom, when, and how it went (no content). ' + (C.enabled ? "Collecting." : "Stopped.") + '</span></div>' +
+      '<label class="row check-row"><input type="checkbox" data-comms="content"' + (C.content ? ' checked' : '') + '> Capture message content (opt-in)</label>' +
+      '<p class="muted small">Content may include private conversations and tool arguments. Sanitized previews are kept locally until cleared or displaced by newer records. Credentials and media are omitted. Content capture resets on restart; disabling it keeps existing history. JSON and streamed replies are captured only on Open27 relays, including CodieAnswers when routed through one.</p>' +
+      "</div></div>";
   }
   function updateCommsView() {
     var root = $("#comms-rows");
@@ -1293,7 +1303,7 @@
     return s && s.relay && !s.is_app ? s : null;
   }
   function savedRelay(job, s) {
-    var mine = (s.job_settings || {})[job] || {}, out = { service_id: s.id, values: {}, speakable: job === "llm" ? !!s.speakable_replies : null };
+    var mine = (s.job_settings || {})[job] || {}, out = { service_id: s.id, values: {} };
     SAMPLING.forEach(function (f) { out.values[f[0]] = mine[f[0]] == null ? "" : String(mine[f[0]]); });
     return out;
   }
@@ -1304,12 +1314,12 @@
   function editRelay(job, s) {
     var b = data.brain, d = relayDraftFor(job, s);
     b.relayDraft = b.relayDraft || {};
-    if (b.relayDraft[job] !== d) b.relayDraft[job] = d = { service_id: d.service_id, values: Object.assign({}, d.values), speakable: d.speakable };
+    if (b.relayDraft[job] !== d) b.relayDraft[job] = d = { service_id: d.service_id, values: Object.assign({}, d.values) };
     return d;
   }
   function sameRelay(a, b) {
     var num = function (v) { return v === "" || v == null ? "" : isNaN(Number(v)) ? v : Number(v); };
-    return a.speakable === b.speakable && SAMPLING.every(function (f) { return num(a.values[f[0]]) === num(b.values[f[0]]); });
+    return SAMPLING.every(function (f) { return num(a.values[f[0]]) === num(b.values[f[0]]); });
   }
   function relayEdits() {  // jobs whose Open27 settings differ from what's saved
     var b = data.brain;
@@ -1334,8 +1344,8 @@
       return '<div class="field"><label for="' + fid + '">' + esc(f[1]) + '</label><input class="input mono" type="number" id="' + fid + '" data-samp="' + f[0] + '" data-samp-job="' + job +
         '" min="' + f[2] + '" max="' + f[3] + '" step="0.05" value="' + esc(d.values[f[0]]) + '" placeholder="Model\'s default"><small class="muted">' + esc(f[4]) + "</small></div>";
     }).join("");
-    var speak = job === "llm" ? '<label class="row small" style="gap:8px;align-items:flex-start"><input type="checkbox" id="samp-speakable" data-samp-job="llm"' + (d.speakable ? " checked" : "") +
-      '><span><b>Speakable replies.</b> Open27 takes emoji and markdown (such as *stars*) out of her replies on the way back, so her voice never gets a piece of a reply without words and nothing is read out as "asterisk".</span></label>' : "";
+    var speak = job === "llm" ? settingPointer("Speakable replies is " + (data.service.speakable_replies !== false ? "on" : "off") +
+      " (one switch for all of Open27): emoji and markdown " + (data.service.speakable_replies !== false ? "are" : "aren't") + " taken out of her replies on the way back.") : "";
     var shared = job === "memory" && r.target === "language" ? " Memory uses " + s.name + " with Language; these apply to its memory requests only." : "";
     var tip = job === "llm" ? '<p class="muted small" style="margin:0">Also worth doing in CODIE\'s app: add a line to the character\'s prompt such as “Speak in plain sentences, without emoji or formatting”, and clear her chat history, so old replies stop teaching the model the habit.</p>' : "";
     return '<div class="route-opts stack"><h4 style="margin:0">Open27\'s settings for ' + (job === "llm" ? "Language" : "Memory") + " on " + esc(s.name) + "</h4>" +
@@ -1390,7 +1400,7 @@
     }
     var svc = own.service_id ? serviceById(own.service_id) : null;
     if (job === "llm" && svc && svc.relay) {
-      steps.push(["Changed on the way back", !svc.speakable_replies ? "nothing: speakable replies is off" :
+      steps.push(["Changed on the way back", data.service.speakable_replies === false ? "nothing: speakable replies is off (Settings)" :
         ev.cleaned ? "Open27 took " + ev.cleaned.removed_chars + " emoji or markdown characters out of the latest reply that had any" : "nothing needed taking out so far"]);
     }
     if (job === "memory" && ev.repair) {
@@ -1569,9 +1579,8 @@
         ", so Open27 handed control back to CODIE.</span></div>");
     }
     var watched = s.routes && s.routes.some(function (r) { return r.target === "provider"; });
-    var setting = withSetting && watched ? '<label class="row check-row"><input type="checkbox" data-act="b-auto-fallback"' + (s.auto_fallback ? " checked" : "") +
-      (data.busy ? " disabled" : "") + "> If a service stops answering, move its job to CODE27's cloud by itself</label>" +
-      '<p class="muted small" style="margin:0">Off by default: the job stops working until the service is back, but nothing is sent to CODE27\'s cloud without you choosing it.</p>' : "";
+    var setting = withSetting && watched ? settingPointer("Automatic fallback is " + (s.auto_fallback ? "on: a job whose service stops answering moves to CODE27's cloud by itself." :
+      "off: a job whose service stops answering waits for it, and nothing goes to CODE27's cloud without you choosing it.")) : "";
     if (!items.length && !setting) return "";
     return '<div class="panel sm"><div class="panel-body stack"><h3 style="margin:0">' + (items.length ? "Needs attention" : "If a service stops answering") + "</h3>" +
       items.join("") + setting + "</div></div>";
@@ -1582,9 +1591,55 @@
     if (!s || !s.needs_open27) return "";
     return '<div class="panel sm"><div class="panel-body stack"><h3 style="margin:0">Open27 needs to keep running</h3>' +
       '<p class="muted small" style="margin:0">A job uses a server through Open27. If Open27 stops, CODIE can\'t do that job until it starts again.</p>' +
-      '<label class="row check-row"><input type="checkbox" data-act="b-autostart"' + (b.autostart ? " checked" : "") + (data.busy ? " disabled" : "") +
-      "> Start Open27 when I log in (in the background, no window)</label></div></div>";
+      settingPointer("Start Open27 when I log in: " + (b.autostart ? "on." : "off.")) + "</div></div>";
   }
+
+  /* ----- Settings (CR26): how Open27 behaves normally. Recording switches live in Diagnostics > Communications. ----- */
+  function openSettings() {
+    state.diag = true; state.diagSection = "settings"; data.error = ""; render(); window.scrollTo(0, 0);
+    backend.settings().then(function (r) { Object.assign(data.service, r); render(); }, function () {});
+    backend.autostart().then(function (a) { data.brain.autostart = !!a.enabled; render(); }, function () {});
+  }
+  function settingRow(key, on, title, text) {
+    return '<label class="row check-row" style="align-items:flex-start;gap:10px"><input type="checkbox" data-setting="' + key + '"' + (on ? " checked" : "") +
+      (data.busy ? " disabled" : "") + '><span><b>' + esc(title) + '</b><br><span class="muted small">' + text + "</span></span></label>";
+  }
+  function settingsView() {
+    var sv = data.service, b = data.brain;
+    var replies = '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Replies</h2>' +
+      '<p class="muted small" style="margin:0">Both work on services CODIE reaches through Open27\'s relay (a server on this computer). Services CODIE reaches directly, such as Grok or CODE27\'s cloud, pass by Open27 and aren\'t changed.</p>' +
+      settingRow("speakable_replies", sv.speakable_replies !== false, "Speakable replies",
+        "Takes emoji and markdown (such as *stars*) out of her spoken replies on the way back, so her voice never gets a piece without words and nothing is read out as “asterisk”. Never touches memory updates or tool calls.") +
+      settingRow("repair_responses", sv.repair_responses !== false, "Repair response formats",
+        "When a model answers a memory update in the wrong shape (for example a written [] or missing lists), puts it back in the form CODIE asked for, so the update saves. Never changes what is remembered, and never touches her spoken replies.") +
+      "</div></div>";
+    var reliability = '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Reliability</h2>' +
+      settingRow("auto_fallback", !!sv.auto_fallback, "Fall back automatically",
+        "If a service stops answering, move its job to CODE27's cloud by itself. Off: the job stops working until the service is back, but nothing is sent to CODE27's cloud without you choosing it.") +
+      '<label class="row check-row" style="align-items:flex-start;gap:10px"><input type="checkbox" data-act="b-autostart"' + (b.autostart ? " checked" : "") + (data.busy ? " disabled" : "") +
+        '><span><b>Start Open27 when I log in</b><br><span class="muted small">In the background, no window. Needed when a job uses a server through Open27: if Open27 stops, CODIE can\'t do that job.</span></span></label>' +
+      "</div></div>";
+    return '<div><p class="eyebrow">Open27</p><h1>Settings</h1><p class="lede">How Open27 behaves while CODIE runs. ' +
+      "Where each job runs, and its thinking and sampling, are set per job in “Who does the thinking”. Recording and logs are in Diagnostics.</p></div>" +
+      messages() + replies + reliability +
+      '<div class="row"><button class="btn primary" type="button" data-act="diag-close">' + (state.dashboard ? "Back to dashboard" : "Back") + "</button></div>";
+  }
+  // A pointer left where a switch used to be: shows its state and opens Settings.
+  function settingPointer(text) {
+    return '<p class="muted small" style="margin:0">' + text + ' <button class="link-btn" type="button" data-diagnostic="settings">Change in Settings</button></p>';
+  }
+  document.addEventListener("change", function (e) {
+    var key = e.target.dataset && e.target.dataset.setting;
+    if (!key) return;
+    var body = {}, on = !!e.target.checked;
+    body[key] = on;
+    run("Saving Open27's settings", backend.putSettings(body)).then(function (r) {
+      Object.assign(data.service, r);
+      if (key === "auto_fallback" && data.brain.status) data.brain.status.auto_fallback = !!r.auto_fallback;
+      if (key === "repair_responses") data.comms.repair = !!r.repair_responses;
+      render();
+    }, function () { render(); });
+  });
 
   function copyText(text, done) {
     return (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(function () {
@@ -1936,11 +1991,6 @@
       run("Switching CODIE back to her local backend", backend.applyRouting(data.deviceId, { routes: {} })).then(function (st) {
         b.status = st; render();
       }, function () {});
-    } else if (a === "b-auto-fallback") {
-      var auto = !!el.checked;
-      run(auto ? "Turning on automatic fallback" : "Turning off automatic fallback", backend.setAutoFallback(auto)).then(function (r) {
-        if (b.status) b.status.auto_fallback = !!r.auto_fallback; render();
-      }, function () { render(); });
     } else if (a === "b-autostart") {
       var on = !!el.checked;
       run(on ? "Setting Open27 to start when you log in" : "Turning off starting with this computer", backend.setAutostart(on)).then(function (r) {
@@ -1990,7 +2040,6 @@
         });
         var body = bodies[rs.id] || (bodies[rs.id] = { job_settings: {} });
         body.job_settings[job] = values;
-        if (job === "llm") body.speakable_replies = !!d.speakable;
       });
       if (bad) { data.error = bad; render(); return; }
       (reassert ? JOBS.map(function (j) { return j.id; }) : routeJobs).forEach(function (jid) {
@@ -2079,7 +2128,7 @@
       var sjob = ds.sampJob, ss = relayService(sjob, b.draft && b.draft[sjob]);
       if (!ss) return true;
       var sd = editRelay(sjob, ss);
-      if (ds.samp) sd.values[ds.samp] = t.value.trim(); else sd.speakable = t.checked;
+      if (ds.samp) sd.values[ds.samp] = t.value.trim();
       if (e.type === "change") render();
       return true;
     }
@@ -2117,7 +2166,8 @@
         : lede) + "</p></div>" +
       messages() +
       '<div class="row"><button class="btn primary" type="button" data-act="diag-open">Testing &amp; diagnostics</button>' +
-      '<span class="muted small">Try each feature, re-run the automatic checks, see CODIE\'s latest errors.</span></div>' +
+      '<button class="btn ghost" type="button" data-diagnostic="settings">Settings</button>' +
+      '<span class="muted small">Try each feature, see what happened, or change how Open27 behaves.</span></div>' +
       healthPanel(false) + brainPanel + keepRunningPanel() +
       '<div class="stats">' +
       '<div class="panel sm"><div class="panel-body stat"><span class="v">' + (off ? "Offline" : data.online === null && d.online === false ? "Offline" : "Online") + '</span><span class="k">' + esc(d.host || "Device") + "</span></div></div>" +
@@ -2126,7 +2176,7 @@
       '<div class="panel sm"><div class="panel-body stat"><span class="v mono" style="font-size:18px">' + esc(data.service.address.replace(/^https?:\/\//, "")) + '</span><span class="k">Service</span></div></div></div>' +
       '<div class="panel"><div class="panel-body stack"><div class="row" style="justify-content:space-between"><h2>Recent events</h2><span class="tag accent">' + (LIVE ? "Live" : "Sample") + "</span></div>" +
       (data.log.entries.length ? '<div class="log-list">' + logRows(data.log.entries.slice(0, 8)) + "</div>" +
-        '<p class="muted small" style="margin:0">The full log is in Testing &amp; diagnostics.</p>'
+        '<p class="muted small" style="margin:0"><button class="link-btn" type="button" data-diagnostic="errors">See all activity</button></p>'
         : '<p class="muted" style="margin:0">' + (data.log.loaded ? "Nothing recorded yet. Run a test or change where a job runs." : "Reading…") + "</p>") +
       '</div></div><div class="row" style="justify-content:space-between"><div class="row"><button class="btn ghost" type="button" data-act="restart">Run setup again</button>' +
       '<button class="btn ghost" type="button" data-act="unpair">Unpair</button></div>' +
@@ -2250,6 +2300,7 @@
     var t = e.target;
     var diagnostic = t.closest("[data-diagnostic]");
     if (diagnostic) {
+      if (diagnostic.dataset.diagnostic === "settings") { openSettings(); return; }
       if (!data.deviceId) return;
       state.diagSection = diagnostic.dataset.diagnostic;
       data.comms.tab = diagnostic.dataset.diagnostic === "comms" ? "comms" : "errors";
@@ -2294,11 +2345,6 @@
     var a = act.dataset.act;
     if (a === "b-goto") { enter(STEP_INDEX.brain); return; }
     if (a === "diag-open") { openDiag(); return; }
-    if (a === "diag-errors" || a === "diag-comms") {
-      data.comms.tab = a === "diag-comms" ? "comms" : "errors";
-      if (state.diagSection !== "tests") state.diagSection = data.comms.tab;
-      render(); if (data.comms.tab === "comms" && !data.comms.paused) pollComms(false); return;
-    }
     if (a === "comms-pause") { data.comms.paused = !data.comms.paused; render(); if (!data.comms.paused) pollComms(true); return; }
     if (a === "comms-clear" || a === "comms-collect") {
       var action = !LIVE ? wait(0, { enabled: !data.comms.enabled }) :

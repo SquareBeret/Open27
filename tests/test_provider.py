@@ -496,23 +496,31 @@ class JobSettingsStoreTests(unittest.TestCase):
         sid = store.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
         s = store.update(sid, job_settings={"llm": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}})
         self.assertEqual(s["job_settings"], {"llm": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}, "memory": {}})
-        self.assertTrue(s["speakable_replies"])
+        self.assertNotIn("speakable_replies", s)  # one Open27 setting since CR26
         s = store.update(sid, job_settings={"llm": {"temperature": None}, "memory": {"temperature": 0.3}})
         self.assertEqual(s["job_settings"], {"llm": {"top_p": 0.8, "presence_penalty": 1.5}, "memory": {"temperature": 0.3}})
         for bad in ({"llm": {"temperature": 3}}, {"llm": {"top_k": 20}}, {"vision": {}}, {"llm": {"top_p": True}}):
             with self.subTest(bad=bad), self.assertRaises(errors.InvalidRequest):
                 store.update(sid, job_settings=bad)
-        self.assertFalse(store.update(sid, speakable_replies=False)["speakable_replies"])
 
     def test_only_relayed_services_have_them(self):
         store = self.store()
         sid = store.create("xai", "Grok")["id"]
         self.assertEqual(store.get(sid)["job_settings"], {"llm": {}, "memory": {}})
-        self.assertFalse(store.get(sid)["speakable_replies"])
         with self.assertRaises(errors.InvalidRequest):
             store.update(sid, job_settings={"llm": {"temperature": 0.7}})
-        with self.assertRaises(errors.InvalidRequest):
-            store.update(sid, speakable_replies=True)
+
+    def test_legacy_speakable_is_read_once_and_removed(self):
+        store = self.store()
+        a = store.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
+        b = store.create("custom_openai_compatible", "LM Studio", base_url="http://127.0.0.1:1234/v1", relay=True)["id"]
+        store.create("xai", "Grok")
+        data = store._load()
+        data["services"][a]["speakable_replies"] = False  # as saved before CR26; b never set it
+        store._write(data)
+        self.assertEqual(sorted(store.take_legacy_speakable()), [False, True])  # relayed services only
+        self.assertNotIn("speakable_replies", store._load()["services"][a])
+        self.assertEqual(sorted(store.take_legacy_speakable()), [True, True], "the old field is gone")
 
     def test_a_service_saved_with_one_thinking_off_reads_as_both_jobs(self):
         store = self.store()
