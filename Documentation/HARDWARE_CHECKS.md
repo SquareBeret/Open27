@@ -105,13 +105,33 @@ Read-only checks on 2026-12-05 (GET only, nothing changed on the device), firmwa
 | Thinking depth on `qwen3:14b` through Ollama 0.32 (direct requests from this PC) | **observed** | `low` and `high` don't reduce thinking (about 1,000 to 1,400 characters either way, 3 to 4 s); only `none` turns it off (2.2 s, 41 tokens). Forced tool call (`tool_choice: required`): 3.6 s with thinking, 0.5 s without, 4/4 tool calls either way. CODIE offers only low/medium/high for the OpenAI-compatible type |
 | Context size | **observed: not the cause** | Ollama runs qwen3:14b with a 16,384-token context; CODIE's largest requests in the morning capture were about 9,000 tokens |
 
-Still to run, with someone talking to CODIE (CR18 step 7):
+CR18 step 7, run 2026-12-05 through Open27's API with typed turns (`agent.message`, silent, retention `full`):
 
 | Check | Result | Notes |
 |---|---|---|
-| Spec re-downloaded from CODIE and compared with the saved copy | not yet run | The saved spec has 161 operations; the update post says 159 |
-| Memory on its own local model, Language unchanged | not yet run | Does a Memory-only route work in the Speech Pipeline? Watch the relay for Memory requests (a forced tool call) going to the Memory model |
-| Memory on CODE27's cloud | not yet run | Privacy shows partial and names Memory; no Memory requests in the relay |
-| Thinking depth low vs high on `qwen3:14b` | not yet run | Is `reasoning_effort` in the request the relay sees, and does the reply's thinking size (`reasoning_chars`) change? |
-| When a route or option change takes effect | not yet run | Mid-conversation, or from the next session |
-| Apply and Put everything back with options set | not yet run | Routes, Memory and options identical to the backup afterwards |
+| Options set and read back | **pass** | Language on the relayed Ollama with thinking depth `low` and reply limit 800: CODIE stores `options_json` `{"max_output_tokens":800,"reasoning_effort":"low"}` and status reads it back |
+| Options reach the model | **pass** | The relay sees `reasoning_effort: low` and `max_tokens: 800` (CODIE sends the reply limit as `max_tokens`). At CODIE's default she sends no reply limit at all |
+| Thinking depth `low` on `qwen3:14b` | **observed: not followed** | Replies still thought first (946 and 1,343 characters of thinking). Status shows set and sent, with the thinking it observed, and claims no effect |
+| Memory on CODE27's cloud | **pass** | `pipeline_llm` `company_cloud`; privacy `partial` with Memory `code27`; only the conversation request went through the relay |
+| Memory "same as the language model" | **pass** | `pipeline_llm` `conversation`; Memory requests (forced tool call) come through the relay with Language's model and options; privacy lists Memory as local |
+| Memory with a reply limit | **observed** | Memory inherits Language's options: with 800 tokens, qwen spent the whole budget thinking (`finish_reason: length`, 2,459 characters of thinking, no tool call), so the memory update failed. Don't set a low reply limit while thinking is on |
+| When a change takes effect | **observed** | From the next turn: the typed turn sent right after Apply used the new route and options |
+| Apply and Put everything back with options set | **pass** | Afterwards backend `cloud`, `chained`, every route and `options_json` identical to the state read before the test, Open27's profile removed (none left), CODIE in charge. The backup file is deleted after a successful restore |
+| Thinking off (Open27 tweak) | **observed** | Every request reached Ollama with `reasoning_effort: none`; replies in 0.6 to 2.6 s. Without thinking, qwen copies its own earlier lines much more (see stage 6) |
+| Spec re-downloaded and compared with the saved copy | not run | The saved spec has 161 operations; the update post says 159 |
+| Memory on its own separate local model | not run | Covered in part: Memory routes to the cloud or with Language as expected |
+
+## Stage 6: Why CODIE goes silent and repeats herself on qwen3:14b (diagnosis for CR23)
+
+Captured 2026-12-05 with full request and reply copies, Ollama's server log and CODIE's own turn errors.
+
+| Check | Result | Notes |
+|---|---|---|
+| Silent turns | **cause found** | `agent.message` error: `PROVIDER_ERROR … streaming tts requires speakable text`. qwen ends replies with emoji after the last sentence; CODIE streams the reply to CODE27's voice in pieces, a piece with only emoji is refused and the whole turn fails (state `Error` about 2.5 s after the reply arrives). The same text spoken in one piece with `voice.say` plays fine, so it depends on how the stream is split. Grok never ended replies with emoji |
+| Emoji and markdown in replies | **observed** | 0 of 114 replies on Dec 4 had emoji; 16 of 16 in the last hour on Dec 5, spread through the history. Markdown (`*Ember Sweep*`) is read aloud as "asterisk" |
+| Gestures | **not the cause** | The body-language request (`animation_select_action_tags`, tool not forced) sometimes comes back empty; turns spoke and failed either way, and CODIE starts talking before gestures arrive |
+| Memory extraction | **cause found** | The tool requires `creates`, `updates` and `deletes` (strict schema, forced call). qwen sends only `creates`; CODIE rejects it (`"updates" is required and must not be null`). 3 of 3 failed. The dialogue-state and summary update was valid 3 of 3. No emoji involved |
+| Repetition | **observed** | CODIE sends no sampling settings; Ollama's log shows temperature 1.0, top_p 1.0, repeat_penalty 1, presence_penalty 0. Two different questions got the same 41-token reply word for word. The dialogue state and summary were stuck at 3:13 pm and fed the same topics every turn; "Ember Sweep" is the light pattern's name (`light:template:normal-ember-sweep`) in the device state CODIE adds to each request |
+| Prompt size and truncation | **observed: no truncation** | Conversation prompt 7,376 tokens (54 messages: 12 system sections, 20 exchanges of history, observations, the new words) in a 16,384-token context; Ollama reports `truncated = 0` |
+| Ollama's prompt template | **observed** | System messages are placed in one block at the top, so CODIE's last-minute observations (placed just before the user's words) move ahead of the history |
+| Same problem on v0.1.0 | **observed** | Rolled back to v0.1.0 (end of CR12): the same slow replies and drops, so CR13 to CR18 did not cause it |
