@@ -213,7 +213,17 @@
     },
     updateService: function (sid, body) {
       var svc = MOCK_SERVICES.filter(function (x) { return x.id === sid; })[0];
-      svc.name = body.name; svc.base_url = body.base_url || ""; svc.is_app = !!body.is_app;      if (body.api_key) svc.has_key = true;
+      if (body.name !== undefined) { svc.name = body.name; svc.base_url = body.base_url || ""; svc.is_app = !!body.is_app; }
+      if (body.api_key) svc.has_key = true;
+      if (body.speakable_replies !== undefined) svc.speakable_replies = !!body.speakable_replies;
+      if (body.job_settings) {  // per field, like the server: a value sets it, null removes it
+        svc.job_settings = svc.job_settings || {};
+        Object.keys(body.job_settings).forEach(function (job) {
+          var cur = Object.assign({}, svc.job_settings[job] || {}), upd = body.job_settings[job] || {};
+          Object.keys(upd).forEach(function (k) { if (upd[k] == null || upd[k] === false) delete cur[k]; else cur[k] = upd[k]; });
+          svc.job_settings[job] = cur;
+        });
+      }
       return wait(200, svc);
     },
     deleteService: function (sid) { MOCK_SERVICES =MOCK_SERVICES.filter(function (x) { return x.id !== sid; }); return wait(150, { deleted: true }); },
@@ -1190,12 +1200,21 @@
     if (r.target === "other") rows += '<p class="muted small" style="margin:0">Now: ' + esc(routeLabel(r)) + ". Pick one of the above to manage it here.</p>";
     var voice = r.target === "service" && job.id === "tts" && !(serviceById(r.service_id) || {}).is_app
       ? '<div class="field"><label for="route-voice">Voice</label><input id="route-voice" class="input mono" data-route-voice="tts" value="' + esc(r.voice || "") + '" placeholder="e.g. alloy"></div>' : "";
+    // Everything here is a draft until Apply, which sends CODIE's route and saves Open27's settings together.
+    var dirty = jobDirty(job.id), how = optionControls(job.id, r) + relaySettings(job.id, r), now = settingStatus(job.id);
+    var applyBtn = '<button class="btn primary" type="button" data-act="b-apply"' + deviceAttrs(data.busy || !data.deviceId || (b.status || {}).editable === false) + ">Apply to CODIE</button>";
     return '<div class="panel sm route-menu"><div class="panel-body stack">' +
-      '<div class="row" style="justify-content:space-between"><h3 style="margin:0">' + esc(job.name) + ": where does it run?</h3>" +
+      '<div class="row" style="justify-content:space-between"><h3 style="margin:0">' + esc(job.name) +
+        (dirty ? ' <span class="tag" title="Changes in this menu reach CODIE and Open27 only when you click Apply">Not applied yet</span>' : "") + "</h3>" +
       '<button class="btn ghost" type="button" data-act="b-menu-close" style="min-height:32px;padding:0 12px">Done</button></div>' +
+      '<h4 style="margin:0">Where it runs</h4>' +
       '<div class="route-rows" role="radiogroup" aria-label="' + esc(job.name) + '">' + rows + "</div>" +
       (b.services.length ? "" : '<p class="muted small" style="margin:0">Add a service above to move this job off CODE27\'s cloud.</p>') + voice +
-      memoryNotes(r) + optionControls(job.id, r) + settingStatus(job.id) + "</div></div>";
+      memoryNotes(r) +
+      (how ? '<h4 style="margin:0">How it answers</h4>' + how : "") +
+      (dirty ? '<div class="notice" role="status"><span><b>Not applied yet.</b> CODIE and Open27 still use what\'s shown under “On CODIE now”. Apply sends all of this menu at once.</span></div>' +
+        '<div class="row">' + applyBtn + "</div>" : "") +
+      (now ? '<h4 style="margin:0">On CODIE now</h4>' + now : "") + "</div></div>";
   }
 
   // CR18: what Memory is, and what moving it means.
@@ -1252,9 +1271,77 @@
       }
       return '<div class="field"><label for="' + id + '">' + esc(text[0]) + "</label>" + input + (text[1] ? '<small class="muted">' + esc(text[1]) + "</small>" : "") + "</div>";
     }).join("");
-    return '<div class="route-opts stack"><h4 style="margin:0">Settings for this job</h4>' +
+    return '<div class="route-opts stack"><h4 style="margin:0">CODIE\'s settings</h4>' +
       '<p class="muted small" style="margin:0">Only what this service type offers. Left on CODIE\'s default, nothing extra is sent.</p>' +
       '<div class="grid-2">' + fields + "</div></div>";
+  }
+
+  // CR23: what Open27's relay adds for this job on a server on this computer. Kept per job on the service, so
+  // Language and Memory can differ even when both use the same server. Edits are a draft (data.brain.relayDraft)
+  // until Apply saves them together with CODIE's route.
+  var SAMPLING = [
+    ["temperature", "Temperature", 0, 2, "How adventurous the wording is. Lower is steadier."],
+    ["top_p", "Top p", 0, 1, "How many of the likely next words it picks from. Lower is more focused."],
+    ["presence_penalty", "Presence penalty", -2, 2, "Nudges it toward new words and topics, once a word has appeared at all."],
+    ["frequency_penalty", "Frequency penalty", -2, 2, "The one for repetition: the more often a word has already been used, the less likely it is again. Start small (0.3 to 0.5); high values make wording odd."]
+  ];
+  function relayService(job, r) {
+    if ((job !== "llm" && job !== "memory") || !r) return null;
+    var route = job === "memory" && r.target === "language" ? data.brain.draft.llm || {} : r;
+    if (route.target !== "service") return null;
+    var s = serviceById(route.service_id);
+    return s && s.relay && !s.is_app ? s : null;
+  }
+  function savedRelay(job, s) {
+    var mine = (s.job_settings || {})[job] || {}, out = { service_id: s.id, values: {}, speakable: job === "llm" ? !!s.speakable_replies : null };
+    SAMPLING.forEach(function (f) { out.values[f[0]] = mine[f[0]] == null ? "" : String(mine[f[0]]); });
+    return out;
+  }
+  function relayDraftFor(job, s) {  // the unapplied edit for this service, or what's saved
+    var d = (data.brain.relayDraft || {})[job];
+    return d && d.service_id === s.id ? d : savedRelay(job, s);
+  }
+  function editRelay(job, s) {
+    var b = data.brain, d = relayDraftFor(job, s);
+    b.relayDraft = b.relayDraft || {};
+    if (b.relayDraft[job] !== d) b.relayDraft[job] = d = { service_id: d.service_id, values: Object.assign({}, d.values), speakable: d.speakable };
+    return d;
+  }
+  function sameRelay(a, b) {
+    var num = function (v) { return v === "" || v == null ? "" : isNaN(Number(v)) ? v : Number(v); };
+    return a.speakable === b.speakable && SAMPLING.every(function (f) { return num(a.values[f[0]]) === num(b.values[f[0]]); });
+  }
+  function relayEdits() {  // jobs whose Open27 settings differ from what's saved
+    var b = data.brain;
+    if (!b.draft) return [];
+    return ["llm", "memory"].filter(function (job) {
+      var s = relayService(job, b.draft[job]);
+      return !!s && !sameRelay(relayDraftFor(job, s), savedRelay(job, s));
+    });
+  }
+  function jobDirty(job) { return changedJobs().indexOf(job) >= 0 || relayEdits().indexOf(job) >= 0; }
+  function pendingJobs() {
+    var all = changedJobs().slice();
+    relayEdits().forEach(function (j) { if (all.indexOf(j) < 0) all.push(j); });
+    return all;
+  }
+  function relaySettings(job, r) {
+    var s = relayService(job, r);
+    if (!s) return "";
+    var d = relayDraftFor(job, s), kind = job === "llm" ? "conversation" : "memory";
+    var fields = SAMPLING.map(function (f) {
+      var fid = "samp-" + job + "-" + f[0];
+      return '<div class="field"><label for="' + fid + '">' + esc(f[1]) + '</label><input class="input mono" type="number" id="' + fid + '" data-samp="' + f[0] + '" data-samp-job="' + job +
+        '" min="' + f[2] + '" max="' + f[3] + '" step="0.05" value="' + esc(d.values[f[0]]) + '" placeholder="Model\'s default"><small class="muted">' + esc(f[4]) + "</small></div>";
+    }).join("");
+    var speak = job === "llm" ? '<label class="row small" style="gap:8px;align-items:flex-start"><input type="checkbox" id="samp-speakable" data-samp-job="llm"' + (d.speakable ? " checked" : "") +
+      '><span><b>Speakable replies.</b> Open27 takes emoji and markdown (such as *stars*) out of her replies on the way back, so her voice never gets a piece of a reply without words and nothing is read out as "asterisk".</span></label>' : "";
+    var shared = job === "memory" && r.target === "language" ? " Memory uses " + s.name + " with Language; these apply to its memory requests only." : "";
+    var tip = job === "llm" ? '<p class="muted small" style="margin:0">Also worth doing in CODIE\'s app: add a line to the character\'s prompt such as “Speak in plain sentences, without emoji or formatting”, and clear her chat history, so old replies stop teaching the model the habit.</p>' : "";
+    return '<div class="route-opts stack"><h4 style="margin:0">Open27\'s settings for ' + (job === "llm" ? "Language" : "Memory") + " on " + esc(s.name) + "</h4>" +
+      '<p class="muted small" style="margin:0">Open27\'s relay adds these to each ' + kind + " request. Left blank, nothing is sent and the model's own default applies. Apply saves them with the rest of this menu; the next request uses them." + esc(shared) + "</p>" +
+      speak + '<div class="grid-2">' + fields + "</div>" +
+      tip + "</div>";
   }
 
   // Set on CODIE (read back), sent to the model (seen in Open27's relay) and what came back, kept apart.
@@ -1287,8 +1374,11 @@
     if (ev.sent.think === false && !ev.sent.thinking_off) parts.push("thinking off");
     if (ev.sent.max_tokens != null) parts.push("reply length limit " + ev.sent.max_tokens + (ev.sent.length_field ? " (" + ev.sent.length_field + ")" : ""));
     else if (ev.sent.length_field === "none") parts.push("no reply length limit (the model writes until it's done)");
-    var sent = parts.join(", ");
-    steps.push(["Sent to the model", (sent || "no thinking or length settings") + ", seen in Open27's relay"]);
+    if (ev.sent.sampling_set) parts.push(SAMPLING.filter(function (f) { return ev.sent[f[0]] != null; }).map(function (f) { return f[1].toLowerCase() + " " + ev.sent[f[0]]; }).join(", ") + " (added by Open27)");
+    var sent = parts.join(", "), applied = data.brain.appliedAt, stale = applied && ev.sent_at_ms && ev.sent_at_ms < applied;
+    steps.push(["Sent to the model", stale
+      ? "Waiting for her next request since you applied. Talk to CODIE. The one before Apply carried " + (sent || "no thinking or length settings") + "."
+      : (sent || "no thinking or length settings") + ", seen in Open27's relay" + (applied && ev.sent_at_ms ? " on her latest request, after you applied" : "")]);
     var rep = ev.reply;
     if (!rep) steps.push(["What came back", "Not observed yet."]);
     else {
@@ -1297,6 +1387,16 @@
       back.push(rep.reasoning_chars ? "the model thought first (" + rep.reasoning_chars + " characters)" : "no thinking returned");
       if (rep.finish_reason === "length") back.push("cut off at the length limit");
       steps.push(["What came back", back.join(", ") + "."]);
+    }
+    var svc = own.service_id ? serviceById(own.service_id) : null;
+    if (job === "llm" && svc && svc.relay) {
+      steps.push(["Changed on the way back", !svc.speakable_replies ? "nothing: speakable replies is off" :
+        ev.cleaned ? "Open27 took " + ev.cleaned.removed_chars + " emoji or markdown characters out of the latest reply that had any" : "nothing needed taking out so far"]);
+    }
+    if (job === "memory" && ev.repair) {
+      var REPAIR = { valid: "nothing: the update was already in CODIE's form", missing_fields_filled: "Open27 filled in the empty lists the model left out, so the update saves",
+        json_arguments: "Open27 turned a written reply into the form CODIE asked for", empty_memory_actions: "Open27 turned an empty written reply into “no changes”" };
+      steps.push(["Changed on the way back", REPAIR[ev.repair.outcome] || "the update didn't match CODIE's form and went on unchanged (" + ev.repair.outcome + ")"]);
     }
     return statusList(steps);
   }
@@ -1648,7 +1748,7 @@
     var b = data.brain;
     var lede = "CODIE has five AI jobs. Out of the box they run in CODE27's cloud, and Memory uses the same model as Language. Add the services you want, then click a job to choose where it runs.";
     if (!b.loaded) return header(STEP_INDEX.brain, "Who does the thinking?", lede) + messages() + offlineNotice() + nav("Continue", true);
-    var changes = changedJobs(), pv = privacyOf(b.draft), s = b.status || {};
+    var changes = pendingJobs(), pv = privacyOf(b.draft), s = b.status || {};
     var answer = b.worked === true ? '<span class="result ok">Confirmed</span>' : b.worked === false ? '<span class="result fail">Noted: didn\'t work</span>' :
       '<span class="row" style="gap:6px;display:inline-flex"><span class="muted">Did it answer?</span>' +
       '<button class="btn ghost" type="button" data-act="b-yes" style="min-height:30px;padding:0 10px">Yes</button>' +
@@ -1659,7 +1759,7 @@
           : ' title="Send this whole setup to CODIE again, even though it looks applied">Re-apply to CODIE</button>') +
       '<button class="btn ghost" type="button" data-act="b-test-all"' + deviceAttrs(data.busy || !data.deviceId) + ">Test services</button>" +
       (s.applied ? '<button class="btn ghost" type="button" data-act="b-restore"' + deviceAttrs(data.busy) + ">Put everything back</button>" : "") +
-      (changes.length ? '<span class="tag">' + changes.length + " change" + (changes.length > 1 ? "s" : "") + " not applied</span>" : "") + "</div>" +
+      (changes.length ? '<span class="tag">Not applied yet: ' + esc(changes.map(function (j) { return JOB_BY_ID[j].name; }).join(", ")) + "</span>" : "") + "</div>" +
       (s.applied && !changes.length ? '<p style="margin:0">Say something to CODIE. ' + answer + "</p>" : "") +
       (s.applied ? '<p class="muted small" style="margin:0">Open27 saved CODIE\'s original settings before the first change. “Put everything back” restores them exactly.</p>' : "");
     var mode = s.editable === false
@@ -1875,21 +1975,46 @@
       ids.reduce(function (p, sid) { return p.then(function () { return testService(sid); }); }, Promise.resolve()).catch(function () {});
     } else if (a === "b-menu-close") { b.menu = null; render(); }
     else if (a === "b-apply") {
-      var routes = {}, missing = [], pendingJobs = changedJobs(), reassert = !pendingJobs.length && !(b.draftOrch && b.draftOrch !== inCharge());
-      (reassert ? JOBS.map(function (j) { return j.id; }) : pendingJobs).forEach(function (jid) {
+      // One Apply commits the whole draft: Open27's relay settings first (so the next request carries them), then CODIE's routes.
+      var routes = {}, missing = [], routeJobs = changedJobs(), relayJobs = relayEdits(), bodies = {}, bad = "";
+      var orchChange = !!(b.draftOrch && b.draftOrch !== inCharge());
+      var reassert = !routeJobs.length && !orchChange && !relayJobs.length;
+      relayJobs.forEach(function (job) {
+        var rs = relayService(job, b.draft[job]), d = relayDraftFor(job, rs), values = {};
+        SAMPLING.forEach(function (f) {
+          var v = String(d.values[f[0]] == null ? "" : d.values[f[0]]).trim();
+          if (v === "") { values[f[0]] = null; return; }
+          var n = Number(v);
+          if (!isFinite(n) || n < f[2] || n > f[3]) bad = bad || JOB_BY_ID[job].name + ": " + f[1].toLowerCase() + " must be a number from " + f[2] + " to " + f[3] + ".";
+          values[f[0]] = n;
+        });
+        var body = bodies[rs.id] || (bodies[rs.id] = { job_settings: {} });
+        body.job_settings[job] = values;
+        if (job === "llm") body.speakable_replies = !!d.speakable;
+      });
+      if (bad) { data.error = bad; render(); return; }
+      (reassert ? JOBS.map(function (j) { return j.id; }) : routeJobs).forEach(function (jid) {
         var r = b.draft[jid];
         if (r.target === "other") return;
         if (r.target === "service" && !r.model) missing.push(JOB_BY_ID[jid].plain);
         routes[jid] = routeBody(r);
       });
       if (missing.length) { data.error = "Choose a model for " + missing.join(" and ") + "."; render(); return; }
-      var orch = reassert ? inCharge() : b.draftOrch && b.draftOrch !== inCharge() ? b.draftOrch : null;  // re-apply re-sends who's in charge too
-      var step = Object.keys(routes).length ? backend.applyRouting(data.deviceId, { routes: routes }) : backend.routing(data.deviceId);
+      var orch = reassert ? inCharge() : orchChange ? b.draftOrch : null;  // re-apply re-sends who's in charge too
+      var saved = Object.keys(bodies).reduce(function (p, sid) {
+        return p.then(function () { return backend.updateService(sid, bodies[sid]); });
+      }, Promise.resolve());
+      var step = saved.then(function () {
+        return Object.keys(routes).length ? backend.applyRouting(data.deviceId, { routes: routes }) : backend.routing(data.deviceId);
+      });
       run(reassert ? "Sending the whole setup to CODIE again" : "Applying to CODIE", step.then(function (st) {
         return orch ? backend.setInCharge(data.deviceId, orch).then(function (r) { state.mode = r.mode || (orch === "app" ? "body" : "provider"); return st; }) : st;
       })).then(function (st) {
-        b.status = st; b.draft = routesFromStatus(st); b.draftOrch = null; b.menu = null; b.worked = null; render();
-      }, function () {});
+        // The menu stays open so "On CODIE now" can show what her next request carries.
+        b.status = st; b.draft = routesFromStatus(st); b.draftOrch = null; b.relayDraft = {}; b.appliedAt = Date.now(); b.worked = null;
+        data.note = "Applied. Talk to CODIE: “On CODIE now” shows what her next request carried.";
+        return refreshServices();
+      }).catch(function () {});
     } else if (a === "b-restore") {
       run("Putting CODIE's original settings back", backend.provRestore(data.deviceId)).then(function (st) {
         b.status = st; b.draft = routesFromStatus(st); b.menu = null; b.worked = null; b.draftOrch = null;
@@ -1950,6 +2075,14 @@
       return true;
     }
     if (ds.routeVoice) { b.draft.tts.voice = t.value.trim(); if (e.type === "change") render(); return true; }
+    if (ds.sampJob) {  // Open27's relay settings: a draft until Apply
+      var sjob = ds.sampJob, ss = relayService(sjob, b.draft && b.draft[sjob]);
+      if (!ss) return true;
+      var sd = editRelay(sjob, ss);
+      if (ds.samp) sd.values[ds.samp] = t.value.trim(); else sd.speakable = t.checked;
+      if (e.type === "change") render();
+      return true;
+    }
     return false;
   }
 
@@ -2131,7 +2264,7 @@
     if (stepBtn) { enter(+stepBtn.dataset.step); return; }
     var pick = t.closest("[data-select]");
     if (pick) { data.selected = data.found[+pick.dataset.select]; data.pairingId = null; render(); return; }
-    var jobChip = t.closest("[data-job]");
+    var jobChip = t.closest("[data-job]:not([data-act])");  // a button that names a job (e.g. b-fallback) is an action, not a chip
     if (jobChip) { openJobMenu(jobChip.dataset.job); return; }
     var answer = t.closest("[data-answer]");
     if (answer) {
@@ -2279,9 +2412,9 @@
   });
 
   document.addEventListener("keydown", function (e) {
-    var chip = e.target.closest && e.target.closest("[data-job]");
+    var chip = e.target.closest && e.target.closest("[data-job]:not([data-act])");
     if (chip && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openJobMenu(chip.dataset.job); }
-    if (e.key === "Escape" && data.brain.menu) { var open = data.brain.menu; data.brain.menu = null; render(); var back = $('[data-job="' + open + '"]'); if (back) back.focus(); }
+    if (e.key === "Escape" && data.brain.menu) { var open = data.brain.menu; data.brain.menu = null; render(); var back = $('[data-job="' + open + '"]:not([data-act])'); if (back) back.focus(); }
     var sel = e.target.closest("[data-select]");
     if (sel && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); sel.click(); }
     if (e.target.closest("#code")) {
@@ -2476,9 +2609,14 @@
     });
   }
 
-  // Refresh where jobs run and their health every 30 s (the diagram's unapplied choices are kept).
+  // Refresh where jobs run and their health every 30 s (the diagram's unapplied choices are kept), and every 5 s for
+  // five minutes after an Apply while the Language or Memory menu is open, so "On CODIE now" shows her next request.
+  var routingTick = 0;
   setInterval(function () {
-    var onBrain = !state.dashboard && STEPS[state.step].key === "brain";
+    var onBrain = !state.dashboard && STEPS[state.step].key === "brain", b = data.brain;
+    var watching = (b.menu === "llm" || b.menu === "memory") && b.appliedAt && Date.now() - b.appliedAt < 300000;
+    routingTick = (routingTick + 1) % 6;
+    if (routingTick && !watching) return;
     if (!LIVE || !data.deviceId || data.busy || offline() || !(state.dashboard || (onBrain && data.brain.loaded))) return;
     backend.routing(data.deviceId).then(function (st) {
       var typing = document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
@@ -2486,7 +2624,7 @@
       if (!data.brain.loaded) data.brain.draft = routesFromStatus(st);
       if (!typing) render();
     }, function () {});
-  }, 30000);
+  }, 5000);
 
   /* ----- start ----- */
   checkHealth();

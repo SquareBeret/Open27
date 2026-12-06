@@ -23,6 +23,7 @@ import h11
 MAX_BYTES = 512 * 1024
 MAX_WAIT = 30.0
 TOOLS = {"context_apply_memory_actions", "context_apply_background_update"}
+MEMORY_KEYS = ("creates", "updates", "deletes")
 
 
 def _json(text):
@@ -86,6 +87,26 @@ def matches(value: Any, schema: Any, depth: int = 0) -> bool:
     return True
 
 
+def _fill_missing(args: Any, name: str, schema: dict):
+    """Memory actions only: a missing or null list means 'no change', so it becomes [].
+
+    Needs at least one list present, never touches a present value, and the result
+    must match the whole schema; otherwise None.
+    """
+    if name != "context_apply_memory_actions" or not isinstance(args, dict):
+        return None
+    if not any(args.get(key) is not None for key in MEMORY_KEYS):
+        return None
+    props = schema.get("properties", {})
+    filled = dict(args)
+    for key in MEMORY_KEYS:
+        if filled.get(key) is None:
+            if not isinstance(props, dict) or not matches([], props.get(key)):
+                return None
+            filled[key] = []
+    return filled if filled != args and matches(filled, schema) else None
+
+
 def contract(payload: Any):
     if not isinstance(payload, dict) or type(payload.get("stream", False)) is not bool:
         return None
@@ -125,7 +146,14 @@ def adapt(payload: Any, selected):
             args = _json(args) if isinstance(args, str) else args
         except (ValueError, TypeError):
             return None, "invalid_arguments"
-        return None, "valid" if matches(args, schema) else "schema_mismatch"
+        if matches(args, schema):
+            return None, "valid"
+        filled = _fill_missing(args, name, schema)
+        if filled is None:
+            return None, "schema_mismatch"
+        result = copy.deepcopy(payload)
+        result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json.dumps(filled, ensure_ascii=False)
+        return result, "missing_fields_filled"
     if choice.get("finish_reason") != "stop" or message.get("function_call"):
         return None, "incomplete_response"
     try:
@@ -137,7 +165,10 @@ def adapt(payload: Any, selected):
         args = {"creates": [], "updates": [], "deletes": []}
         reason = "empty_memory_actions"
     if not matches(args, schema):
-        return None, "schema_mismatch"
+        args = _fill_missing(args, name, schema)
+        if args is None:
+            return None, "schema_mismatch"
+        reason = "missing_fields_filled"
     result = copy.deepcopy(payload)
     result["choices"][0]["message"]["content"] = None
     result["choices"][0]["message"]["tool_calls"] = [{

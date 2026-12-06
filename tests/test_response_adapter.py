@@ -256,3 +256,53 @@ def test_real_relay_repairs_once_without_replaying_request():
             server.close()
             await server.wait_closed()
     asyncio.run(run())
+
+
+def _tool_reply(arguments):
+    return {"id": "example", "object": "chat.completion", "model": "qwen3:14b", "choices": [
+        {"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "context_apply_memory_actions",
+                                                               "arguments": arguments}}]}}]}
+
+
+@pytest.mark.parametrize("arguments", ['{"creates":[{"fact":"Likes tea"}]}',
+    '{"creates":[],"updates":null,"deletes":null}', '{"deletes":[]}'])
+def test_missing_or_null_memory_lists_become_empty(arguments):
+    original = _tool_reply(arguments)
+    replacement, reason = adapt(original, contract(request_payload()))
+    assert reason == "missing_fields_filled"
+    assert original["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == arguments
+    call = replacement["choices"][0]["message"]["tool_calls"][0]
+    assert call["id"] == "call_1"
+    args = json.loads(call["function"]["arguments"])
+    present = {k: v for k, v in json.loads(arguments).items() if v is not None}
+    assert args == {"creates": [], "updates": [], "deletes": [], **present}
+
+
+@pytest.mark.parametrize("arguments", ['{}', '{"creates":[{"fact":1}]}', '{"creates":[],"extra":1}',
+    '{"creates":null,"updates":null,"deletes":null}', '{"creates":"none"}'])
+def test_missing_field_repair_never_guesses(arguments):
+    assert adapt(_tool_reply(arguments), contract(request_payload())) == (None, "schema_mismatch")
+
+
+def test_missing_fields_in_text_reply_are_filled_and_wrapped():
+    replacement, reason = adapt(completion('{"creates":[{"fact":"Likes tea"}]}'), contract(request_payload()))
+    assert reason == "missing_fields_filled"
+    assert json.loads(replacement["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]) == {
+        "creates": [{"fact": "Likes tea"}], "updates": [], "deletes": []}
+
+
+def test_sse_tool_call_with_missing_lists_is_repaired_on_the_wire():
+    records = []
+    s = session(records=records)
+    s.request(wire_request(request_payload(stream=True)))
+    events = [{"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {
+        "role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+            "name": "context_apply_memory_actions", "arguments": '{"creates":[]}'}}]}, "finish_reason": None}]},
+        {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}]
+    body = "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+    out = s.response(wire_response(body, sse=True))
+    assert records[-1][0]["status"] == "missing_fields_filled"
+    data = json.loads(out.split(b"\r\n\r\n", 1)[1].split(b"\n\n")[0][6:])
+    args = json.loads(data["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"])
+    assert args == {"creates": [], "updates": [], "deletes": []}

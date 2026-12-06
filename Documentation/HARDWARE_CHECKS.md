@@ -135,3 +135,31 @@ Captured 2026-12-05 with full request and reply copies, Ollama's server log and 
 | Prompt size and truncation | **observed: no truncation** | Conversation prompt 7,376 tokens (54 messages: 12 system sections, 20 exchanges of history, observations, the new words) in a 16,384-token context; Ollama reports `truncated = 0` |
 | Ollama's prompt template | **observed** | System messages are placed in one block at the top, so CODIE's last-minute observations (placed just before the user's words) move ahead of the history |
 | Same problem on v0.1.0 | **observed** | Rolled back to v0.1.0 (end of CR12): the same slow replies and drops, so CR13 to CR18 did not cause it |
+| Sampling settings Ollama 0.32 honours | **observed** | Two marked requests, read from the sampler line in Ollama's log. OpenAI route (`/v1/chat/completions`, the one CODIE uses): `temperature`, `top_p`, `presence_penalty` and `frequency_penalty` are applied; `top_k` and `repeat_penalty` are ignored (log showed the model's top_k 20 and repeat_penalty 1.000). Ollama's own route (`/api/chat` with `options`) applies all six. CR23 offers only the four the OpenAI route honours |
+| Strict tool schemas | **observed: not enforced** | Ollama passed qwen's memory-actions call that left out required fields, so CODIE received a call her schema rejects. Only a repair on the way back (CR23) fills them |
+
+## Stage 7: Speakable, steady replies on qwen3:14b (CR23)
+
+Live check 2026-12-05 against Ollama 0.32 on this computer, through a relay of its own (not CODIE yet).
+
+| Check | Result | Notes |
+|---|---|---|
+| Speakable replies | **pass** | Streamed conversation reply with emoji and `*emphasis*` (the system prompt asked for them): 10 characters removed, CODIE would receive two plain sentences. Comms record `phase: cleanup`, `removed_chars: 10` |
+| Language settings sent | **pass** | Conversation request carried `reasoning_effort: none`, temperature 0.7, top_p 0.8, presence_penalty 1.5 (`sampling_set: true` in the record) |
+| Memory settings kept apart | **pass** | Memory request (CODIE's real memory-actions schema, forced tool) carried only Memory's temperature 0.3: no thinking override, no Language sampling |
+| Memory repair | **pass** | qwen sent only `creates` again; the adapter filled `updates` and `deletes` with `[]` (`missing_fields_filled`), so CODIE would accept the update |
+| With CODIE | **pass** | 2026-12-06, Capri with Language and Memory both on qwen3:14b through the relay; owner satisfied. Details below |
+
+**With CODIE (2026-12-06).** Traffic recorded byte for byte at the relay (temporary diagnostic recorder, replaced by CR24) and CODIE's conversation state polled alongside.
+
+| Check | Result | Notes |
+|---|---|---|
+| Thinking off holds | **pass** | Every conversation and memory request carried `reasoning_effort: none` |
+| Reply time | **pass** | Each turn is four requests in a row on one connection: conversation about 2.2 s to first byte and 3 s complete; gesture choice about 1.2 s; the background summary about 15.5 s (about 1000 tokens), which runs while she speaks and isn't noticed; memory actions about 1.5 s |
+| Spoken replies | **pass** | Replies spoken within a few seconds. The remaining turn errors started at speech onset and match CODIE's `DEVICE_INTERRUPTED` with reason `vad_start` (she heard a noise and gave up the reply); CODIE recovered each time |
+| Memory updates | **pass** | The repair turned qwen's written `[]` into "no changes" in 6 of 12 memory replies (`empty_memory_actions`); no memory errors after that |
+| Open27 unchanged otherwise | **pass** | Apart from speakable cleanup, the replies CODIE received were byte-identical to Ollama's |
+| Cloud baseline | **pass** | Same conversation on Grok (direct, not relayed): no errors |
+| Sampling values | **fixed** | Not sent during the check: the setup page saved sampling values only with a separate button, and its buttons closed the menu. Fixed in CR23: one Apply per job menu saves them with the route; the next request's values show under "On CODIE now" |
+| Open item | not reproduced | One memory request at 09:49 was held about 30 s (the repair's wait limit) before the conversation that followed failed. Not seen again; suspected overlapping connections. Watch for it with CR24's capture |
+| Old history | note | Replies saved before the cleanup kept teaching the model emoji until they left the history; CR25 adds a one-time clean-up of recent chat history |

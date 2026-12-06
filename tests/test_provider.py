@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from open27.provider import ProviderSetup
+from open27.provider.services import ServiceStore
 from open27.sim import FakeDevice
 from open27.transport import errors, pairing
 from open27.transport.client import DeviceClient
@@ -343,6 +345,21 @@ class NativeRoutingTests(ProviderCase):
             await self.setup.apply_routes({"llm": {"target": "service", "service_id": self.local["id"], "model": "m",
                                                    "options": {"reasoning_effort": "off"}}}, services)
 
+    async def test_language_and_memory_keep_their_own_thinking(self):
+        services = self.make_services()
+        relayed = services.create("custom_openai_compatible", "Ollama here", base_url="http://127.0.0.1:11434/v1", relay=True)
+        services.set_relay(relayed["id"], "192.168.1.20:11435", 11435)
+        route = {"target": "service", "service_id": relayed["id"], "model": "qwen3:14b"}
+        status = await self.setup.apply_routes({"llm": {**route, "options": {"reasoning_effort": "off"}},
+                                                "memory": {**route, "options": {"reasoning_effort": "medium"}}}, services)
+        settings = services.get(relayed["id"])["job_settings"]
+        self.assertEqual(settings, {"llm": {"thinking_off": True}, "memory": {}})
+        routes = {r["capability"]: r for r in status["routes"]}
+        self.assertEqual(routes["llm"]["options"].get("reasoning_effort"), "off")
+        self.assertEqual(routes["memory"]["options"].get("reasoning_effort"), "medium")
+        await self.setup.apply_routes({"memory": {**route, "options": {"reasoning_effort": "off"}}}, services)
+        self.assertEqual(services.get(relayed["id"])["job_settings"], {"llm": {"thinking_off": True}, "memory": {"thinking_off": True}})
+
     def full_state(self):
         return (self.device.ai_backend, self.device.ai_architecture,
                 {k: {f: v[f] for f in ("target_type", "profile_id", "api_format", "model", "voice", "options_json")}
@@ -467,3 +484,44 @@ class CatalogChoicesTests(unittest.TestCase):
         self.assertEqual([c["key"] for c in local["tts"]], ["speed"])
         self.assertIn("none", next(c for c in choices["qwen"]["controls"]["llm"] if c["key"] == "reasoning_effort")["choices"])
         self.assertEqual(set(choices["xai"]["controls"]), {"llm", "vlm", "memory"}, "no voice job, so no voice controls")
+
+
+class JobSettingsStoreTests(unittest.TestCase):
+    def store(self):
+        folder = tempfile.mkdtemp()
+        return ServiceStore(Path(folder) / "services.json")
+
+    def test_sampling_is_set_per_job_validated_and_cleared(self):
+        store = self.store()
+        sid = store.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
+        s = store.update(sid, job_settings={"llm": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}})
+        self.assertEqual(s["job_settings"], {"llm": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}, "memory": {}})
+        self.assertTrue(s["speakable_replies"])
+        s = store.update(sid, job_settings={"llm": {"temperature": None}, "memory": {"temperature": 0.3}})
+        self.assertEqual(s["job_settings"], {"llm": {"top_p": 0.8, "presence_penalty": 1.5}, "memory": {"temperature": 0.3}})
+        for bad in ({"llm": {"temperature": 3}}, {"llm": {"top_k": 20}}, {"vision": {}}, {"llm": {"top_p": True}}):
+            with self.subTest(bad=bad), self.assertRaises(errors.InvalidRequest):
+                store.update(sid, job_settings=bad)
+        self.assertFalse(store.update(sid, speakable_replies=False)["speakable_replies"])
+
+    def test_only_relayed_services_have_them(self):
+        store = self.store()
+        sid = store.create("xai", "Grok")["id"]
+        self.assertEqual(store.get(sid)["job_settings"], {"llm": {}, "memory": {}})
+        self.assertFalse(store.get(sid)["speakable_replies"])
+        with self.assertRaises(errors.InvalidRequest):
+            store.update(sid, job_settings={"llm": {"temperature": 0.7}})
+        with self.assertRaises(errors.InvalidRequest):
+            store.update(sid, speakable_replies=True)
+
+    def test_a_service_saved_with_one_thinking_off_reads_as_both_jobs(self):
+        store = self.store()
+        sid = store.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
+        data = json.loads(store.path.read_text())
+        del data["services"][sid]["job_settings"]
+        data["services"][sid]["thinking_off"] = True
+        store.path.write_text(json.dumps(data))
+        both = {"llm": {"thinking_off": True}, "memory": {"thinking_off": True}}
+        self.assertEqual(store.get(sid)["job_settings"], both)
+        self.assertEqual(store.update(sid, name="Ollama 2")["job_settings"], both)
+        self.assertNotIn("thinking_off", json.loads(store.path.read_text())["services"][sid])

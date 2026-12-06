@@ -227,11 +227,19 @@ class Service:
         return relay.info()
 
     def _request_options(self, service_id: str) -> dict[str, Any] | None:
-        """What the relay changes in this service's chat requests: thinking off (Thinking depth "off"), or nothing."""
+        """What the relay changes for this service, per job: thinking off and sampling for Language (``llm``,
+        conversation requests) and Memory (forced-tool requests), and whether conversation replies are cleaned."""
         try:
-            return {"reasoning_effort": "none"} if self.services.get(service_id).get("thinking_off") else None
+            service = self.services.get(service_id)
         except errors.Open27Error:
             return None
+        out: dict[str, Any] = {"speakable": bool(service.get("speakable_replies"))}
+        for job, settings in (service.get("job_settings") or {}).items():
+            job_options = {k: v for k, v in settings.items() if k != "thinking_off"}
+            if settings.get("thinking_off"):
+                job_options["reasoning_effort"] = "none"
+            out[job] = job_options
+        return out
 
     def note_evidence(self, service_id: str, fields: dict[str, Any]) -> None:
         """Keep the latest request and reply facts per relayed service and request kind."""
@@ -244,8 +252,16 @@ class Service:
             entry = self.relay_evidence.setdefault(service_id, {}).setdefault(fields["request_kind"], {})
             entry.update(sent_at_ms=int(time.time() * 1000), model=fields.get("model"),
                          sent={k: fields[k] for k in ("reasoning_effort", "think", "max_tokens", "length_field",
-                                                       "thinking_off", "codie_reasoning_effort") if k in fields})
+                                                       "thinking_off", "codie_reasoning_effort", "sampling_set",
+                                                       "temperature", "top_p", "presence_penalty", "frequency_penalty")
+                               if k in fields})
             entry.pop("reply", None)
+        elif fields.get("phase") == "cleanup":
+            entry = self.relay_evidence.setdefault(service_id, {}).setdefault("conversation", {})
+            entry["cleaned"] = {"removed_chars": fields.get("removed_chars", 0), "at_ms": int(time.time() * 1000)}
+        elif fields.get("kind") == "adapter":
+            entry = self.relay_evidence.setdefault(service_id, {}).setdefault("memory", {})
+            entry["repair"] = {"tool": fields.get("tool"), "outcome": fields.get("status"), "at_ms": int(time.time() * 1000)}
         elif fields.get("phase") == "receive" and op in self._relay_kinds:
             kind = self._relay_kinds.pop(op)
             entry = self.relay_evidence.setdefault(service_id, {}).setdefault(kind, {})
@@ -718,6 +734,10 @@ def create_app(service: Service | None = None) -> Starlette:
             out["relay"] = bool(body["relay"])
         if "thinking_off" in body:
             out["thinking_off"] = bool(body["thinking_off"])
+        if "speakable_replies" in body:
+            out["speakable_replies"] = bool(body["speakable_replies"])
+        if body.get("job_settings") is not None:
+            out["job_settings"] = body["job_settings"]  # validated by the service store
         return out
 
     async def list_services(request: Request) -> Response:

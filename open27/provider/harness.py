@@ -74,7 +74,8 @@ ARCHITECTURE_NAMES = {"chained": "Speech Pipeline", "realtime": "Unified speech 
 MEMORY_ROUTES = {"chained": "pipeline_llm", "realtime": "realtime_llm", "live": "live_llm"}  # CODIE's "Maintenance Model"
 OPTION_CAPABILITY = {MEMORY: "llm"}
 # Thinking depth "off": CODIE's catalog has no such choice, so for a service behind Open27's relay it is kept on the
-# service (``thinking_off``) and the relay sends ``reasoning_effort: "none"`` with each chat request instead.
+# service per job (``job_settings[job].thinking_off``) and the relay sends ``reasoning_effort: "none"`` with that
+# job's chat requests instead (conversation requests for ``llm``, forced-tool requests for ``memory``).
 THINKING_OFF = "off"
 THINKING_JOBS = ("llm", MEMORY)  # catalog route_options and formats for Memory are the language model's
 T = TypeVar("T")
@@ -398,7 +399,7 @@ class ProviderSetup:
                     for c in route["controls"]:
                         if c["key"] == "reasoning_effort" and c.get("choices") and THINKING_OFF not in c["choices"]:
                             c["choices"] = [THINKING_OFF, *c["choices"]]
-                    if s.get("thinking_off"):
+                    if ((s.get("job_settings") or {}).get(job) or {}).get("thinking_off"):
                         route["options"]["reasoning_effort"] = THINKING_OFF
             return route
 
@@ -622,7 +623,7 @@ class ProviderSetup:
             return await self.status(services)
         catalog = {c.get("id"): c for c in await self.catalog()}
         plan: dict[str, dict[str, Any]] = {}
-        thinking: dict[str, bool] = {}  # service id -> thinking off, for jobs whose options were given
+        thinking: dict[str, dict[str, bool]] = {}  # service id -> job -> thinking off, for jobs whose options were given
         for job, r in routes.items():
             if job not in JOBS:
                 raise errors.InvalidRequest(f"jobs must be some of {', '.join(JOBS)}")
@@ -646,7 +647,7 @@ class ProviderSetup:
                     if off and not service.get("relay"):
                         raise errors.InvalidRequest(f"Thinking can only be turned off for a service CODIE reaches through "
                                                     f"Open27's relay; {service['name']} isn't one")
-                    thinking[sid] = thinking.get(sid, False) or off
+                    thinking.setdefault(sid, {})[job] = off
                     if off:
                         r = {**r, "options": {k: v for k, v in r["options"].items() if k != "reasoning_effort"}}
                 if r.get("options") is not None:
@@ -679,9 +680,9 @@ class ProviderSetup:
                 body["options_json"] = (json.dumps(p["options"], separators=(",", ":")) if p["options"] is not None
                                         else self._keep_options(current.get(cap), body))
             await self._retry(lambda: self.client.put(f"{AI}/capability-routes/{cap}", json=body))
-        for sid, off in thinking.items():
+        for sid, jobs in thinking.items():
             if services.get(sid).get("relay"):
-                services.update(sid, thinking_off=off)
+                services.update(sid, job_settings={job: {"thinking_off": off} for job, off in jobs.items()})
         await self._settle_backend(backend)
         await self.remove_unused(services)
         return await self.status(services)

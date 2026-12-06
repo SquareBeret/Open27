@@ -17,9 +17,16 @@ Only addresses on the allow list get through: the paired CODIE and this
 computer itself. Everyone else is disconnected immediately. That's a filter
 by address, not authentication; it is only as strong as the local network.
 
-One exception to "byte for byte": a service can be set to turn the model's
-thinking off. The relay then edits each chat request CODIE sends through it
-(``reasoning_effort: "none"``, the same switch ALTHEA uses), and only that.
+Two exceptions to "byte for byte", both set per service:
+
+- Request settings, per job: thinking off (``reasoning_effort: "none"``, the
+  same switch ALTHEA uses) and sampling (temperature, top_p, presence and
+  frequency penalty). The relay edits only those fields of each chat request,
+  using the Language settings for conversation requests and the Memory
+  settings for requests with a forced tool call.
+- Speakable replies: emoji and markdown markers are removed from the text of
+  conversation replies as they stream back, so CODIE's voice never gets a
+  piece of a reply without words. Tool calls are never touched.
 
 Relays live in Open27's background service, not in the setup page, so they
 keep working with the page closed, and stop when the service stops.
@@ -31,6 +38,7 @@ import asyncio
 import contextlib
 import logging
 import json
+import re
 import time
 import uuid
 from collections import deque
@@ -107,31 +115,48 @@ def llm_metadata(payload: Any, request: bool) -> dict[str, Any]:
 
 
 LENGTH_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+SAMPLING_FIELDS = ("temperature", "top_p", "presence_penalty", "frequency_penalty")
+JOB_OF_KIND = {"conversation": "llm", "memory": "memory"}
 
 
 def adjust_request(payload: Any, options: dict[str, Any] | None) -> tuple[bool, dict[str, Any]]:
     """Apply the service's request options to one chat request, in place. ``(changed, facts)``.
 
-    ``options`` is ``{"reasoning_effort": "none"}`` when the service's thinking is off, else empty. The facts are
-    settings, never text, so they are recorded without message capture: ``request_kind``, the ``reasoning_effort``
-    the model receives (and ``codie_reasoning_effort`` when CODIE asked for another), ``thinking_off`` and
-    ``length_field``: which reply length limit CODIE sent (``max_tokens`` etc.), or ``none``.
+    ``options``: ``{"llm": {...}, "memory": {...}}``, the settings for each job; the request's kind picks one
+    (``conversation`` -> ``llm``, ``memory`` -> ``memory``). A job's settings may hold ``reasoning_effort``
+    (``"none"`` when its thinking is off) and the sampling fields. Top-level ``reasoning_effort`` applies to both.
+    The facts are settings, never text, so they are recorded without message capture: ``request_kind``, the
+    ``reasoning_effort`` the model receives (and ``codie_reasoning_effort`` when CODIE asked for another),
+    ``thinking_off``, the sampling values Open27 set (with ``sampling_set``) and ``length_field``: which reply length
+    limit CODIE sent (``max_tokens`` etc.), or ``none``.
     """
     facts = llm_metadata(payload, True)
     if not facts:
         return False, {}
     facts["length_field"] = next((key for key in LENGTH_FIELDS if key in payload), "none")
-    effort = (options or {}).get("reasoning_effort")
-    if not effort:
-        return False, facts
-    before = facts.get("reasoning_effort")
-    payload["reasoning_effort"] = effort
-    if isinstance(payload.get("reasoning"), dict) and "effort" in payload["reasoning"]:
-        payload["reasoning"]["effort"] = effort
-    facts.update(reasoning_effort=effort, thinking_off=True)
-    if before and before != effort:
-        facts["codie_reasoning_effort"] = before
-    return True, facts
+    options = options or {}
+    job = dict(options.get(JOB_OF_KIND.get(facts.get("request_kind"), "llm")) or {})
+    if options.get("reasoning_effort") and "reasoning_effort" not in job:
+        job["reasoning_effort"] = options["reasoning_effort"]
+    changed = False
+    effort = job.get("reasoning_effort")
+    if effort:
+        before = facts.get("reasoning_effort")
+        payload["reasoning_effort"] = effort
+        if isinstance(payload.get("reasoning"), dict) and "effort" in payload["reasoning"]:
+            payload["reasoning"]["effort"] = effort
+        facts.update(reasoning_effort=effort, thinking_off=True)
+        if before and before != effort:
+            facts["codie_reasoning_effort"] = before
+        changed = True
+    for key in SAMPLING_FIELDS:
+        value = job.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            payload[key] = value
+            facts[key] = value
+            facts["sampling_set"] = True
+            changed = True
+    return changed, facts
 
 
 _METHODS = (b"GET ", b"POST ", b"PUT ", b"PATCH ", b"DELETE ", b"HEAD ", b"OPTIONS ")
@@ -145,15 +170,18 @@ class RequestRewriter:
     request is sent on as the exact bytes received. Anything it can't follow (an unusual request, a chunked body it
     doesn't need, ``Expect: 100-continue``, an oversized head or body) turns it off for the rest of the connection:
     from then on bytes pass through untouched. ``facts`` (when given) gets one entry per request, in order, for the
-    relay's records.
+    relay's records. ``replies`` (when given) gets one word per request, in order, for the ``ReplyCleaner``:
+    ``clean`` (a conversation request with speakable replies on), ``keep`` or ``stop`` (a reply it can't follow).
     """
 
     MAX_HEAD = 64 * 1024
     MAX_BODY = 8 * 1024 * 1024
 
-    def __init__(self, options: Any = None, facts: deque[dict[str, Any]] | None = None):
+    def __init__(self, options: Any = None, facts: deque[dict[str, Any]] | None = None,
+                 replies: deque[str] | None = None):
         self.options = options or (lambda: None)
         self.facts = facts
+        self.replies = replies
         self.buf = bytearray()
         self.mode = "head"   # head | stream (non-chat body) | hold (chat body) | pass
         self.remaining = 0
@@ -186,9 +214,11 @@ class RequestRewriter:
         self.buf.clear()
         self.mode = "pass"
 
-    def _note(self, facts: dict[str, Any]) -> None:
+    def _note(self, facts: dict[str, Any], reply: str = "keep") -> None:
         if self.facts is not None:
             self.facts.append(facts)
+        if self.replies is not None:
+            self.replies.append(reply)
 
     def _step(self, out: bytearray) -> bool:
         """Consume what it can from ``buf`` into ``out``; True to go again."""
@@ -231,7 +261,7 @@ class RequestRewriter:
             self.head, self.chunked, self.remaining = head, chunked, length
             self.mode = "hold"
             return True
-        self._note({})
+        self._note({}, "stop" if method in ("HEAD", "CONNECT") else "keep")
         out.extend(head)
         self.remaining = length
         self.mode = "stream" if length else "head"
@@ -254,13 +284,15 @@ class RequestRewriter:
             body, used = bytes(self.buf[:self.remaining]), self.remaining
         raw = bytes(self.buf[:used])
         del self.buf[:used]
-        changed, facts = False, {}
+        changed, facts, options = False, {}, None
         try:
+            options = self.options()
             payload = json.loads(body)
-            changed, facts = adjust_request(payload, self.options())
+            changed, facts = adjust_request(payload, options)
         except (ValueError, TypeError, AttributeError):
             payload = None
-        self._note(facts)
+        speakable = isinstance(options, dict) and options.get("speakable") and facts.get("request_kind") == "conversation"
+        self._note(facts, "clean" if speakable else "keep")
         if changed:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             out.extend(_with_length(self.head, len(body)))
@@ -273,6 +305,333 @@ class RequestRewriter:
             out.extend(body)
         self.head, self.mode = b"", "head"
         return bool(self.buf)
+
+
+# Pictographs and symbols a voice can't say (emoji, dingbats, arrows-as-pictures), and the invisible characters that
+# join or style them. Words, punctuation, curly quotes, dashes and ellipses are kept.
+_UNSPEAKABLE = ((0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x2300, 0x23FF), (0x25A0, 0x25FF),
+                (0xFE00, 0xFE0F), (0x200D, 0x200D), (0x20E3, 0x20E3), (0xE0000, 0xE007F),
+                (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299))
+_MARKERS = "*`"
+_ENDS = ".!?…)\"\u201d"
+
+
+def _unspeakable(ch: str) -> bool:
+    cp = ord(ch)
+    return any(low <= cp <= high for low, high in _UNSPEAKABLE)
+
+
+class SpeakableText:
+    """Removes emoji and markdown markers from a reply that arrives in pieces, keeping what a voice can say.
+
+    Markers: ``*`` and backticks anywhere, ``#`` (and the spaces after it) at the start of a line. Where an emoji is
+    removed, the space before it goes when punctuation follows ("Hi 👋!" -> "Hi!") and a stop after a finished sentence
+    goes too ("flair.) 🌫️💙." -> "flair.)"). Whitespace at the very end is held back and dropped. ``removed`` counts
+    the characters taken out.
+    """
+
+    def __init__(self) -> None:
+        self.held = ""         # whitespace not sent yet
+        self.last = ""         # the last character sent that isn't whitespace
+        self.dropped = False   # an emoji was removed since then
+        self.line_start = True
+        self.heading = False
+        self.removed = 0
+
+    def feed(self, text: str) -> str:
+        out: list[str] = []
+        for ch in text:
+            if _unspeakable(ch):
+                self.removed += 1
+                self.dropped = True
+                continue
+            if ch in _MARKERS:
+                self.removed += 1
+                continue
+            if ch == "#" and self.line_start:
+                self.removed += 1
+                self.heading = True
+                continue
+            if ch.isspace():
+                if self.heading and ch == " ":
+                    self.removed += 1
+                    continue
+                self.heading = False
+                self.held += ch
+                if ch == "\n":
+                    self.line_start = True
+                continue
+            self.heading = False
+            if self.dropped and ch in ".!?,;:":
+                if self.last and self.last in _ENDS:
+                    self.removed += 1 + len(self.held)
+                    self.held = ""
+                    continue
+                self.removed += len(self.held)
+                self.held = ""
+            out.append(self.held)
+            out.append(ch)
+            self.held, self.last, self.dropped, self.line_start = "", ch, False, False
+        return "".join(out)
+
+
+class ReplyCleaner:
+    """Follows the HTTP/1 replies coming back through a relay and makes conversation replies speakable.
+
+    Works with the ``RequestRewriter``'s ``replies`` words, one per request: a ``clean`` reply that is a streamed
+    (``text/event-stream``, chunked) or plain JSON chat completion has the text of each choice cleaned with
+    ``SpeakableText``; tool calls, thinking and every other field are untouched, and a streamed reply is never
+    held back beyond the event being read. Every other reply passes through as the exact bytes received. Anything
+    it can't follow (no word for a reply, an unusual reply, an oversized head) turns it off for the rest of the
+    connection. ``report(removed)`` is called after each cleaned reply that had something removed.
+    """
+
+    MAX_HEAD = 64 * 1024
+    MAX_JSON = 8 * 1024 * 1024
+
+    def __init__(self, replies: deque[str], report: Any = None):
+        self.replies = replies
+        self.report = report or (lambda removed: None)
+        self.buf = bytearray()
+        self.mode = "head"   # head | skip (length) | skip_chunked | sse | json | json_chunked | pass
+        self.remaining = 0
+        self.head = b""
+        self.events = bytearray()  # streamed body bytes not yet a whole event
+        self.text: dict[int, SpeakableText] = {}
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self.mode == "pass":
+            return chunk
+        self.buf.extend(chunk)
+        out = bytearray()
+        try:
+            while self._step(out):
+                pass
+        except Exception:
+            log.debug("relay reply cleaner gave up", exc_info=True)
+            self._give_up(out)
+        return bytes(out)
+
+    def close(self) -> bytes:
+        out = bytearray()
+        self._give_up(out)
+        return bytes(out)
+
+    def _give_up(self, out: bytearray) -> None:
+        if self.mode in ("json", "json_chunked"):
+            out.extend(self.head)
+        elif self.mode == "sse" and self.events:
+            out.extend(_chunk(bytes(self.events)))  # still inside the reply's chunked framing
+        out.extend(self.buf)
+        self.buf.clear()
+        self.events.clear()
+        self.mode = "pass"
+
+    def _step(self, out: bytearray) -> bool:
+        if self.mode == "head":
+            return self._head(out)
+        if self.mode == "skip":
+            take = min(self.remaining, len(self.buf))
+            out.extend(self.buf[:take])
+            del self.buf[:take]
+            self.remaining -= take
+            if self.remaining:
+                return False
+            self.mode = "head"
+            return bool(self.buf)
+        if self.mode in ("skip_chunked", "sse"):
+            piece = _next_chunk(self.buf)
+            if piece is None:
+                return False
+            data, used = piece
+            raw = bytes(self.buf[:used])
+            del self.buf[:used]
+            if self.mode == "skip_chunked":
+                out.extend(raw)
+            elif data is None:  # last chunk: whatever is left, then the end exactly as received
+                if self.events:
+                    out.extend(_chunk(self._clean_events(bytes(self.events))))
+                    self.events.clear()
+                out.extend(raw)
+                self._finish()
+            else:
+                self.events.extend(data)
+                ready = self._complete_events()
+                if ready:
+                    out.extend(_chunk(self._clean_events(ready)))
+            if data is None:
+                self.mode = "head"
+            return bool(self.buf)
+        if self.mode == "json_chunked":
+            parsed = _dechunk(self.buf)
+            if parsed is None:
+                if len(self.buf) > self.MAX_JSON:
+                    self._give_up(out)
+                return False
+            body, used = parsed
+            raw = bytes(self.buf[:used])
+            del self.buf[:used]
+            self._json(out, body, raw)
+            return bool(self.buf)
+        if self.mode == "json":
+            if len(self.buf) < self.remaining:
+                return False
+            body = bytes(self.buf[:self.remaining])
+            del self.buf[:self.remaining]
+            self._json(out, body, body)
+            return bool(self.buf)
+        return False
+
+    def _head(self, out: bytearray) -> bool:
+        if not self.buf:
+            return False
+        if not self.buf[:5] == b"HTTP/"[:len(self.buf)]:
+            self._give_up(out)
+            return False
+        end = self.buf.find(b"\r\n\r\n")
+        if end < 0:
+            if len(self.buf) > self.MAX_HEAD:
+                self._give_up(out)
+            return False
+        head = bytes(self.buf[:end + 4])
+        lines = head[:-4].decode("latin-1").split("\r\n")
+        version, status = lines[0].split(" ", 2)[:2]
+        code = int(status)
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        if 100 <= code < 200 or not self.replies:
+            self._give_up(out)
+            return False
+        word = self.replies.popleft()
+        chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        if word == "stop" or ("transfer-encoding" in headers and not chunked):
+            self._give_up(out)
+            return False
+        del self.buf[:end + 4]
+        length = int(headers.get("content-length", "0") or 0) if not chunked else 0
+        if code in (204, 304):
+            out.extend(head)
+            return bool(self.buf)
+        if not chunked and "content-length" not in headers:  # ends when the connection closes
+            out.extend(head)
+            self.mode = "pass"
+            return False
+        mime = headers.get("content-type", "")
+        clean = (word == "clean" and code == 200 and version == "HTTP/1.1"
+                 and headers.get("content-encoding", "identity") == "identity")
+        self.text = {}
+        if clean and chunked and "text/event-stream" in mime:
+            out.extend(head)
+            self.mode = "sse"
+        elif clean and "json" in mime and (chunked or length <= self.MAX_JSON):
+            self.head = head
+            self.mode, self.remaining = ("json_chunked", 0) if chunked else ("json", length)
+        else:
+            out.extend(head)
+            self.mode, self.remaining = ("skip_chunked", 0) if chunked else ("skip", length)
+            if self.mode == "skip" and not length:
+                self.mode = "head"
+        return bool(self.buf)
+
+    def _complete_events(self) -> bytes:
+        """Whole events (up to the last blank line) taken from ``events``; the rest stays."""
+        lf, crlf = self.events.rfind(b"\n\n"), self.events.rfind(b"\r\n\r\n")
+        end = max(lf + 2 if lf >= 0 else 0, crlf + 4 if crlf >= 0 else 0)
+        ready = bytes(self.events[:end])
+        del self.events[:end]
+        return ready
+
+    def _clean_events(self, block: bytes) -> bytes:
+        out = bytearray()
+        for event in re.split(rb"(?<=\n\n)|(?<=\r\n\r\n)", block):
+            if not event:
+                continue
+            out.extend(self._clean_event(event))
+        return bytes(out)
+
+    def _clean_event(self, event: bytes) -> bytes:
+        try:
+            lines = [line for line in event.decode("utf-8").splitlines() if line]
+            data = [line for line in lines if line.startswith("data:")]
+            if len(data) != 1 or len(lines) != len(data):
+                return event
+            payload = json.loads(data[0][5:].strip())
+            if not self._clean_choices(payload, "delta"):
+                return event
+            ending = "\r\n\r\n" if event.endswith(b"\r\n\r\n") else "\n\n"
+            return ("data: " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ending).encode("utf-8")
+        except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+            return event
+
+    def _clean_choices(self, payload: Any, key: str) -> bool:
+        changed = False
+        if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+            return False
+        for position, choice in enumerate(payload["choices"]):
+            if not isinstance(choice, dict) or not isinstance(choice.get(key), dict):
+                continue
+            content = choice[key].get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            index = choice.get("index", position)
+            text = self.text.setdefault(index if isinstance(index, int) else position, SpeakableText())
+            cleaned = text.feed(content)
+            if cleaned != content:
+                choice[key]["content"] = cleaned
+                changed = True
+        return changed
+
+    def _json(self, out: bytearray, body: bytes, raw: bytes) -> None:
+        try:
+            payload = json.loads(body)
+            if self._clean_choices(payload, "message"):
+                cleaned = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                out.extend(_with_length(self.head, len(cleaned)))
+                out.extend(cleaned)
+            else:
+                out.extend(self.head)
+                out.extend(raw)
+        except (ValueError, UnicodeDecodeError):
+            out.extend(self.head)
+            out.extend(raw)
+        self._finish()
+        self.head, self.mode = b"", "head"
+
+    def _finish(self) -> None:
+        removed = sum(t.removed for t in self.text.values())
+        self.text = {}
+        if removed:
+            try:
+                self.report(removed)
+            except Exception:
+                pass
+
+
+def _chunk(data: bytes) -> bytes:
+    return (format(len(data), "x").encode("ascii") + b"\r\n" + data + b"\r\n") if data else b""
+
+
+def _next_chunk(buf: bytearray) -> tuple[bytes | None, int] | None:
+    """The first chunk of a chunked body in ``buf``: ``(data, bytes used)``, data None for the last chunk (with its
+    trailers and blank line); None while it is incomplete."""
+    eol = buf.find(b"\r\n")
+    if eol < 0:
+        return None
+    size = int(bytes(buf[:eol]).split(b";", 1)[0].strip() or b"0", 16)
+    pos = eol + 2
+    if size == 0:
+        while True:
+            line_end = buf.find(b"\r\n", pos)
+            if line_end < 0:
+                return None
+            if line_end == pos:
+                return None, line_end + 2
+            pos = line_end + 2
+    if len(buf) < pos + size + 2:
+        return None
+    return bytes(buf[pos:pos + size]), pos + size + 2
 
 
 def _dechunk(buf: bytearray) -> tuple[bytes, int] | None:
@@ -325,7 +684,7 @@ class Relay:
     observer: Any = None
     capture_content: Any = None
     adapter_enabled: Any = None
-    request_options: Any = None  # () -> {"reasoning_effort": "none"} when the service's thinking is off
+    request_options: Any = None  # () -> {"llm": {...}, "memory": {...}, "speakable": bool}, see adjust_request
 
     def info(self) -> dict[str, Any]:
         return {"listen": f"{self.listen_host}:{self.listen_port}", "target": f"{self.target_host}:{self.target_port}",
@@ -574,14 +933,22 @@ class RelayManager:
         trace = RelayTrace(relay, peer) if relay.observer else None
         adapter = AdapterSession(relay.adapter_enabled, relay.observer or (lambda *args: None),
                                  relay.capture_content or (lambda: (False, None)), HTTPTrace.assemble_sse) if relay.adapter_enabled else None
-        rewriter = RequestRewriter(relay.request_options, trace.facts if trace else None)
+        replies: deque[str] = deque()
+
+        def cleaned(removed: int) -> None:
+            if relay.observer:
+                relay.observer({"kind": "relay", "transport": "http", "phase": "cleanup", "status": "cleaned",
+                                "removed_chars": removed, "origin": "Open27 relay", "destination": peer})
+        rewriter = RequestRewriter(relay.request_options, trace.facts if trace else None, replies)
+        cleaner = ReplyCleaner(replies, cleaned)
         task = asyncio.current_task()
         if task:
             relay.tasks.add(task)
         try:
             await asyncio.gather(_pipe(reader, up_writer, relay, "bytes_to_server", trace.request if trace else None, adapter, False,
                                        rewriter),
-                                 _pipe(up_reader, writer, relay, "bytes_from_server", trace.response if trace else None, adapter, True))
+                                 _pipe(up_reader, writer, relay, "bytes_from_server", trace.response if trace else None, adapter, True,
+                                       cleaner=cleaner))
         finally:
             if task:
                 relay.tasks.discard(task)
@@ -606,7 +973,7 @@ async def _forward(data: bytes, writer: asyncio.StreamWriter, relay: Relay | Non
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, relay: Relay | None = None,
                 counter: str = "", tap: Any = None, adapter: Any = None, response: bool = False,
-                rewriter: RequestRewriter | None = None) -> None:
+                rewriter: RequestRewriter | None = None, cleaner: ReplyCleaner | None = None) -> None:
     import time
 
     try:
@@ -632,6 +999,15 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, rela
                     tap.feed(chunk)
                 except Exception:
                     tap = None  # parsing is observational; raw forwarding always continues
+            if cleaner is not None:
+                rest = cleaner.feed(chunk) if chunk else cleaner.close()
+                if chunk:
+                    if not rest:
+                        continue  # part of a reply being cleaned
+                    chunk = rest
+                elif rest:
+                    writer.write(adapter.response(rest) if adapter else rest)
+                    await writer.drain()
             if not chunk:
                 if adapter and response:
                     writer.write(adapter.abandon("incomplete_response"))

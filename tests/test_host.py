@@ -370,6 +370,34 @@ class NativeRoutingServiceTests(ServiceCase):
         self.assertEqual(entry["reply"]["reasoning_chars"], 1800)
         self.assertNotIn("conversation", svc.relay_evidence["s1"])
 
+    def test_cleanup_repair_and_sampling_are_kept_as_evidence(self):
+        svc = self.app.state.service
+        svc.note_evidence("s1", {"phase": "send", "operation_id": "op2", "request_kind": "conversation",
+                                 "sampling_set": True, "temperature": 0.7, "top_p": 0.8})
+        svc.note_evidence("s1", {"kind": "relay", "phase": "cleanup", "removed_chars": 4})
+        svc.note_evidence("s1", {"kind": "adapter", "phase": "receive", "status": "missing_fields_filled",
+                                 "tool": "context_apply_memory_actions"})
+        evidence = svc.relay_evidence["s1"]
+        self.assertEqual(evidence["conversation"]["sent"], {"sampling_set": True, "temperature": 0.7, "top_p": 0.8})
+        self.assertEqual(evidence["conversation"]["cleaned"]["removed_chars"], 4)
+        self.assertEqual(evidence["memory"]["repair"]["outcome"], "missing_fields_filled")
+
+    def test_relay_options_follow_each_jobs_settings(self):
+        svc = self.app.state.service
+        sid = svc.services.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True,
+                                  job_settings={"llm": {"thinking_off": True, "temperature": 0.7},
+                                                "memory": {"temperature": 0.2}})["id"]
+        self.assertEqual(svc._request_options(sid), {"speakable": True, "llm": {"temperature": 0.7, "reasoning_effort": "none"},
+                                                     "memory": {"temperature": 0.2}})
+        body = self.http.put(f"/v1/services/{sid}", json={"speakable_replies": False,
+                                                            "job_settings": {"memory": {"thinking_off": True}}},
+                               headers=self.auth)
+        self.assertEqual(body.status_code, 200, body.text)
+        self.assertEqual(svc._request_options(sid)["memory"], {"temperature": 0.2, "reasoning_effort": "none"})
+        self.assertFalse(svc._request_options(sid)["speakable"])
+        bad = self.http.put(f"/v1/services/{sid}", json={"job_settings": {"llm": {"temperature": 9}}}, headers=self.auth)
+        self.assertEqual(bad.status_code, 400)
+
 
 class RelayServiceTests(ServiceCase):
     """CR9: a relayed service (server on this computer only) through the service."""

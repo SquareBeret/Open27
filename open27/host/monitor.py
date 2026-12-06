@@ -28,7 +28,8 @@ _META = frozenset({"kind", "phase", "device_id", "origin", "destination", "endpo
                    "operation_id", "request_id", "turn_id", "bytes", "error_type", "transport", "model", "tool",
                    # model request/reply facts from the relay (settings and counts, never text)
                    "request_kind", "reasoning_effort", "think", "max_tokens", "finish_reason", "tool_calls",
-                   "content_chars", "reasoning_chars", "length_field", "thinking_off", "codie_reasoning_effort"})
+                   "content_chars", "reasoning_chars", "length_field", "thinking_off", "codie_reasoning_effort",
+                   "sampling_set", "temperature", "top_p", "presence_penalty", "frequency_penalty", "removed_chars"})
 _CONTENT = frozenset({"original", "adapted", "text", "content", "message", "role", "type", "data", "state", "status",
                       "turn_id", "request_id", "native_state", "error", "code", "success",
                       "messages", "tool_calls", "function", "name", "arguments", "tools",
