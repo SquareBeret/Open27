@@ -101,7 +101,7 @@ Read-only checks on 2026-12-05 (GET only, nothing changed on the device), firmwa
 | Route options offered for the OpenAI-compatible type | **observed** | `max_output_tokens` (at least 1); `reasoning_effort` low, medium or high (no `none`; the Qwen type offers `none`); `speed` 0.25 to 4 for the voice; `web_search` only with the Responses format |
 | Latest provider error | **observed** | `source: context_maintenance`, "memory extraction failed: provider returned no tool call when one was required", reported as `NETWORK_ERROR` |
 
-| Slow replies and connection errors after applying routes | **observed: cause found** | Each Apply re-saved the service's profile with its key; CODIE then marks the credential `untested` and reports `local_harness_ready: false` (`AI_PROVIDER_CREDENTIAL_UNTESTED`). In that state she was slow on both Ollama and Grok, and once switched back to the `cloud` backend by herself. The working state earlier in the day had the profile `valid` (tested after applying). Open27 now skips re-saving unchanged profiles and runs CODIE's test after a save |
+| Slow replies and connection errors after applying routes | **observed: cause found** | Each Apply re-saved the service's profile with its key; CODIE then marks the credential `untested` and reports `local_harness_ready: false` (`AI_PROVIDER_CREDENTIAL_UNTESTED`). In that state it was slow on both Ollama and Grok, and once switched back to the `cloud` backend by itself. The working state earlier in the day had the profile `valid` (tested after applying). Open27 now skips re-saving unchanged profiles and runs CODIE's test after a save |
 | Thinking depth on `qwen3:14b` through Ollama 0.32 (direct requests from this PC) | **observed** | `low` and `high` don't reduce thinking (about 1,000 to 1,400 characters either way, 3 to 4 s); only `none` turns it off (2.2 s, 41 tokens). Forced tool call (`tool_choice: required`): 3.6 s with thinking, 0.5 s without, 4/4 tool calls either way. CODIE offers only low/medium/high for the OpenAI-compatible type |
 | Context size | **observed: not the cause** | Ollama runs qwen3:14b with a 16,384-token context; CODIE's largest requests in the morning capture were about 9,000 tokens |
 
@@ -110,7 +110,7 @@ CR18 step 7, run 2026-12-05 through Open27's API with typed turns (`agent.messag
 | Check | Result | Notes |
 |---|---|---|
 | Options set and read back | **pass** | Language on the relayed Ollama with thinking depth `low` and reply limit 800: CODIE stores `options_json` `{"max_output_tokens":800,"reasoning_effort":"low"}` and status reads it back |
-| Options reach the model | **pass** | The relay sees `reasoning_effort: low` and `max_tokens: 800` (CODIE sends the reply limit as `max_tokens`). At CODIE's default she sends no reply limit at all |
+| Options reach the model | **pass** | The relay sees `reasoning_effort: low` and `max_tokens: 800` (CODIE sends the reply limit as `max_tokens`). At CODIE's default it sends no reply limit at all |
 | Thinking depth `low` on `qwen3:14b` | **observed: not followed** | Replies still thought first (946 and 1,343 characters of thinking). Status shows set and sent, with the thinking it observed, and claims no effect |
 | Memory on CODE27's cloud | **pass** | `pipeline_llm` `company_cloud`; privacy `partial` with Memory `code27`; only the conversation request went through the relay |
 | Memory "same as the language model" | **pass** | `pipeline_llm` `conversation`; Memory requests (forced tool call) come through the relay with Language's model and options; privacy lists Memory as local |
@@ -121,7 +121,7 @@ CR18 step 7, run 2026-12-05 through Open27's API with typed turns (`agent.messag
 | Spec re-downloaded and compared with the saved copy | not run | The saved spec has 161 operations; the update post says 159 |
 | Memory on its own separate local model | not run | Covered in part: Memory routes to the cloud or with Language as expected |
 
-## Stage 6: Why CODIE goes silent and repeats herself on qwen3:14b (diagnosis for CR23)
+## Stage 6: Why CODIE goes silent and repeats itself on qwen3:14b (diagnosis for CR23)
 
 Captured 2026-12-05 with full request and reply copies, Ollama's server log and CODIE's own turn errors.
 
@@ -136,7 +136,7 @@ Captured 2026-12-05 with full request and reply copies, Ollama's server log and 
 | Ollama's prompt template | **observed** | System messages are placed in one block at the top, so CODIE's last-minute observations (placed just before the user's words) move ahead of the history |
 | Same problem on v0.1.0 | **observed** | Rolled back to v0.1.0 (end of CR12): the same slow replies and drops, so CR13 to CR18 did not cause it |
 | Sampling settings Ollama 0.32 honours | **observed** | Two marked requests, read from the sampler line in Ollama's log. OpenAI route (`/v1/chat/completions`, the one CODIE uses): `temperature`, `top_p`, `presence_penalty` and `frequency_penalty` are applied; `top_k` and `repeat_penalty` are ignored (log showed the model's top_k 20 and repeat_penalty 1.000). Ollama's own route (`/api/chat` with `options`) applies all six. CR23 offers only the four the OpenAI route honours |
-| Strict tool schemas | **observed: not enforced** | Ollama passed qwen's memory-actions call that left out required fields, so CODIE received a call her schema rejects. Only a repair on the way back (CR23) fills them |
+| Strict tool schemas | **observed: not enforced** | Ollama passed qwen's memory-actions call that left out required fields, so CODIE received a call its schema rejects. Only a repair on the way back (CR23) fills them |
 
 ## Stage 7: Speakable, steady replies on qwen3:14b (CR23)
 
@@ -155,8 +155,8 @@ Live check 2026-12-05 against Ollama 0.32 on this computer, through a relay of i
 | Check | Result | Notes |
 |---|---|---|
 | Thinking off holds | **pass** | Every conversation and memory request carried `reasoning_effort: none` |
-| Reply time | **pass** | Each turn is four requests in a row on one connection: conversation about 2.2 s to first byte and 3 s complete; gesture choice about 1.2 s; the background summary about 15.5 s (about 1000 tokens), which runs while she speaks and isn't noticed; memory actions about 1.5 s |
-| Spoken replies | **pass** | Replies spoken within a few seconds. The remaining turn errors started at speech onset and match CODIE's `DEVICE_INTERRUPTED` with reason `vad_start` (she heard a noise and gave up the reply); CODIE recovered each time |
+| Reply time | **pass** | Each turn is four requests in a row on one connection: conversation about 2.2 s to first byte and 3 s complete; gesture choice about 1.2 s; the background summary about 15.5 s (about 1000 tokens), which runs while it speaks and isn't noticed; memory actions about 1.5 s |
+| Spoken replies | **pass** | Replies spoken within a few seconds. The remaining turn errors started at speech onset and match CODIE's `DEVICE_INTERRUPTED` with reason `vad_start` (it heard a noise and gave up the reply); CODIE recovered each time |
 | Memory updates | **pass** | The repair turned qwen's written `[]` into "no changes" in 6 of 12 memory replies (`empty_memory_actions`); no memory errors after that |
 | Open27 unchanged otherwise | **pass** | Apart from speakable cleanup, the replies CODIE received were byte-identical to Ollama's |
 | Cloud baseline | **pass** | Same conversation on Grok (direct, not relayed): no errors |

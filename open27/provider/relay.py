@@ -685,6 +685,7 @@ class Relay:
     capture_content: Any = None
     adapter_enabled: Any = None
     request_options: Any = None  # () -> {"llm": {...}, "memory": {...}, "speakable": bool}, see adjust_request
+    capture: Any = None  # () -> TrafficCapture or None: records each new connection's bytes while on (CR24)
 
     def info(self) -> dict[str, Any]:
         return {"listen": f"{self.listen_host}:{self.listen_port}", "target": f"{self.target_host}:{self.target_port}",
@@ -944,6 +945,9 @@ class RelayManager:
         task = asyncio.current_task()
         if task:
             relay.tasks.add(task)
+        capture = relay.capture() if relay.capture else None
+        if capture is not None and capture.active():  # traffic capture (CR24): every byte, all four directions
+            reader, writer, up_reader, up_writer = capture.wrap(reader, writer, up_reader, up_writer, str(peer))
         try:
             await asyncio.gather(_pipe(reader, up_writer, relay, "bytes_to_server", trace.request if trace else None, adapter, False,
                                        rewriter),

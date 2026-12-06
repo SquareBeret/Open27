@@ -200,7 +200,7 @@ The device routes each job (`llm`, `vlm`, `asr`, `tts`, plus `memory`, below) to
 
 **Services and keys.** Saved services live in `services.json` in the Open27 config folder, next to `credentials.json` and protected the same way (owner-only on POSIX, the user profile's permissions on Windows). API keys are stored only there and sent only to the device; they are never logged or returned (responses carry `has_key`). Because the device calls services directly, the key of every service a job uses is also stored on the device. Only `ServiceStore.key()` reads keys, so a later move to the OS keychain stays inside that module.
 
-**Backend drift and readiness.** CODIE runs her local brain only while every routed profile's key has passed her own connection test: saving a profile with its key marks it `untested`, and until it's tested the backend reports `local_harness_ready: false` (`AI_PROVIDER_CREDENTIAL_UNTESTED`), and she may switch back to the `cloud` backend by herself. So Open27 doesn't save an unchanged profile again (it remembers a fingerprint of what it sent) and runs CODIE's test after any save that leaves the key untested. Routing status reports `local_harness_ready`, `local_harness_block_key`, and `services_ignored: true` with `services_ignored_reason` (`cloud_backend` or the block key) when jobs point at services that conversation doesn't use. The health watch publishes `provider.backend` when that starts and stops, and `POST /v1/devices/{device_id}/routing` with `{"routes": {}}` changes no job: it tests any untested key of a service in use and puts the backend back in step (the setup page's "Use my services again"). The setup page's Apply is always available: with nothing changed it re-sends the whole setup, routes and who's in charge.
+**Backend drift and readiness.** CODIE runs its local brain only while every routed profile's key has passed its own connection test: saving a profile with its key marks it `untested`, and until it's tested the backend reports `local_harness_ready: false` (`AI_PROVIDER_CREDENTIAL_UNTESTED`), and it may switch back to the `cloud` backend by itself. So Open27 doesn't save an unchanged profile again (it remembers a fingerprint of what it sent) and runs CODIE's test after any save that leaves the key untested. Routing status reports `local_harness_ready`, `local_harness_block_key`, and `services_ignored: true` with `services_ignored_reason` (`cloud_backend` or the block key) when jobs point at services that conversation doesn't use. The health watch publishes `provider.backend` when that starts and stops, and `POST /v1/devices/{device_id}/routing` with `{"routes": {}}` changes no job: it tests any untested key of a service in use and puts the backend back in step (the setup page's "Use my services again"). The setup page's Apply is always available: with nothing changed it re-sends the whole setup, routes and who's in charge.
 
 **Backend.** Under the device's `cloud` backend, spoken conversation keeps running through CODE27's cloud even when a job is routed to a provider (on hardware CODIE only checked the provider's model list). So when no `backend` is given, applying routes switches to `local_harness` while any job uses a provider and back to the original backend once every job is on CODE27's cloud again, and `privacy` counts provider jobs as `code27` while the backend is `cloud`.
 
@@ -250,7 +250,7 @@ Open27 also publishes `pairing.changed` with the same fields as the status reply
 
 **Privacy.** With saved services, status includes `privacy`: `jobs` maps each job to `code27`, `local` (an address on this network), `outside` or `app` (the host's own app, a service with `is_app`). `level` is `private` (all four `local`), `app` (none goes to CODE27's cloud or an outside service, and at least one goes to the app), `code27` (all four in CODE27's cloud) or `partial`. Other services are judged by address. A job routed to the app is the app's to handle, and the orchestrator says how: while CODIE orchestrates, the app serves the job with its own service for it; while the app orchestrates, the job goes into the app's own thinking and the app decides whether it goes further. Open27 doesn't look past the app. `privacy.background_connections` is always `not_controlled`: the device's own background connections (sign-in, updates) aren't part of the jobs, haven't been measured, and Open27 can't block them, so hosts shouldn't present `private` as verified.
 
-**What a setup means.** The setup page explains the chosen orchestrator together with the routes: which jobs the app handles, what CODIE still does on her own, and where each job's data goes. It warns, without blocking, when the app orchestrates but jobs still leave the network outside the app: CODIE has no switch for her own listening, and an app can't control a job that isn't routed to it.
+**What a setup means.** The setup page explains the chosen orchestrator together with the routes: which jobs the app handles, what CODIE still does on its own, and where each job's data goes. It warns, without blocking, when the app orchestrates but jobs still leave the network outside the app: CODIE has no switch for its own listening, and an app can't control a job that isn't routed to it.
 
 ## Versioning
 
@@ -258,9 +258,9 @@ This is contract **v1 (draft)**. Breaking changes after the first release bump t
 
 ## Working alongside CODIE's own agent
 
-These commands let a host talk to CODIE as a separate AI, ask her to speak, and check whether she's busy. They don't take control, need no lease and change no routing. How a host uses them (who may send what, how messages are attributed, whether replies are answered) is the host's policy, not Open27's.
+These commands let a host talk to CODIE as a separate AI, ask it to speak, and check whether it's busy. They don't take control, need no lease and change no routing. How a host uses them (who may send what, how messages are attributed, whether replies are answered) is the host's policy, not Open27's.
 
-**CODIE is single-user.** Her conversation has no idea who is speaking: an agent message arrives as the owner's own turn. Put attribution in the text (for example `[Althea] …`). Anything kept with `retention` `chat` or `full` is stored as if the owner had said it.
+**CODIE is single-user.** Its conversation has no idea who is speaking: an agent message arrives as the owner's own turn. Put attribution in the text (for example `[Althea] …`). Anything kept with `retention` `chat` or `full` is stored as if the owner had said it.
 
 ### `agent.message`
 
@@ -269,9 +269,9 @@ One native text turn to the current character. Params:
 | Param | Values | Default | Effect |
 |---|---|---|---|
 | `text` | 1–4000 characters | required | The message. |
-| `retention` | `none`, `chat`, `full` | `none` | `none`: nothing kept (CODIE still reads her existing history and memory). `chat`: kept in chat history. `full`: also updates memory, summaries and diary. |
-| `speech` | `none`, `device` | `none` | `device`: CODIE speaks her reply aloud; the turn completes when playback ends. |
-| `tools` | `none`, `all` | `none` | `all`: CODIE may use her device tools and external tools while answering, so the message can cause real actions. |
+| `retention` | `none`, `chat`, `full` | `none` | `none`: nothing kept (CODIE still reads its existing history and memory). `chat`: kept in chat history. `full`: also updates memory, summaries and diary. |
+| `speech` | `none`, `device` | `none` | `device`: CODIE speaks its reply aloud; the turn completes when playback ends. |
+| `tools` | `none`, `all` | `none` | `all`: CODIE may use its device tools and external tools while answering, so the message can cause real actions. |
 | `timeout` | 5–180 seconds | 35, or 90 with `speech: device` | How long to wait for a final state. |
 
 The turn never interrupts: if CODIE is busy it fails with `DEVICE_BUSY`. `data` has `turn_id`, `request_id`, `text` (the reply) and, while unfinished, `native_state`. If submission or status is lost, or the timeout passes, the result is `unknown`: don't resend; use `agent.status` or `agent.cancel` with the `turn_id` (when one was returned). The same `correlation_id` maps to the same native request ID, so repeating a call with identical params returns the original turn, and changed params fail with `conflict`.
@@ -318,6 +318,21 @@ With content enabled, a `preview` may contain sanitized conversation text, model
 The journal retains the last 500 records in `comms.json` next to service settings, with a background writer and process-local content consent. Preview structure is bounded by depth/list/string limits and 12,000 encoded characters per record. Oversized previews retain model/choice settings and a compact completion summary (finish reasons and tool names), with `preview_truncated: true`; shortened strings carry a truncation marker. Relay body copies are capped at 512 KiB; oversized, unsupported or malformed data is omitted or marked truncated/unparsed. OpenAI HTTP/1 JSON and SSE are supported, including chunked transfer and reassembled content/tool-call deltas. Parsing is passive: apart from thinking off (above), the original bytes continue through the relay unchanged, with no automatic replay or buffering of delivery while awaiting a complete response. Encrypted/compressed or unsupported streams are not decrypted. Consent changes during a message discard its incomplete body copy.
 
 **Coverage:** Shows traffic handled by Open27. Direct CODIE internet traffic is not observed. This includes CodieAnswers only when its requests actually traverse an Open27 relay. A configured route is not proof of delivery. An HTTP response, including 202 acceptance, is not proof that speech or rendering completed. Relay totals are aggregates, not message counts. Simulator checks verify behavior separately from hardware verification.
+
+### Traffic capture (CR24)
+
+The deepest recording level, last in the Recording panel of Diagnostics > Communications. Content capture keeps sanitized previews in the Communications list; traffic capture keeps the exact bytes of every relayed connection, for a review page. Off by default; the switch is saved with the service settings (`relay_capture`) and kept across restarts, and takes effect for connections opened after the change.
+
+| Interface | Behavior |
+|---|---|
+| `GET /v1/capture` | `enabled`, `full`, `bytes` held, `days` (the day files held, as `YYYYMMDD`), `day_cap`, `total_cap`, `keep_days`. |
+| `PUT /v1/capture` | Exactly `{"enabled": bool}`; returns the status. |
+| `DELETE /v1/capture` | Removes every capture file and clears `full`; returns `deleted_files` and the status. |
+| `GET /v1/capture/review` | `{"html": ...}`: a self-contained page with one card per request, several of which can share one connection (kind and the forced tool's name, first-byte and done times from that request, last user message, the reply as CODIE received it, tool calls, streamed pieces, what Open27 changed in the request, request headers and fields, raw reply). Optional `day=YYYYMMDD`; the latest day by default; the newest 200 requests. |
+
+While on, each relayed connection's four directions (`from_codie`, `to_server`, `from_server`, `to_codie`) are written as they cross, plus `open` (the peer address) and `*_eof` when a side closes. Files are JSON lines, one per day, `capture/YYYYMMDD.jsonl` next to `service.json`; each line is `{"t": unix seconds, "conn": id, "dir": direction, "len": bytes, "data": the bytes as latin-1 text}`. Writes go through a background thread so the relay is never held up. Limits: 64 MiB a day and 256 MiB in all; at either cap recording stops, `full` is set and the page says so until captures are deleted. Days older than 7 are removed when a new day's file starts.
+
+**Privacy:** the bytes include CODIE's character prompt, chat history, memories and replies, and any credentials the relayed request carries (the relay itself adds none; the review page hides `Authorization`, `X-Api-Key`, `Api-Key` and `Cookie` values, the files do not). They stay on this computer, under the same token protection as the rest of the API. Only relayed connections are captured.
 
 
 ### Optional maintenance response adapter (CR16)

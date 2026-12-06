@@ -90,6 +90,7 @@
     { id: "openai", name: "OpenAI", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "https://api.openai.com/v1", editable_base_url: false, key: "required" },
     { id: "xai", name: "xAI (Grok)", capabilities: ["llm", "vlm"], default_base_url: "https://api.x.ai/v1", editable_base_url: false, key: "required" }];
   var MOCK_SETTINGS = { speakable_replies: true, repair_responses: true, auto_fallback: false, log_interval_s: 30 };
+  var MOCK_CAPTURE = { enabled: false, full: false, bytes: 1572864, days: ["20261206"], day_cap: 67108864, total_cap: 268435456, keep_days: 7 };
   var MOCK_SERVICES = [
     { id: "s-ollama", name: "Ollama on my PC", provider_id: "custom_openai_compatible", base_url: "http://192.168.1.20:11434/v1", is_app: false, has_key: false },
     { id: "s-grok", name: "Grok", provider_id: "xai", base_url: "", is_app: false, has_key: true }];
@@ -187,11 +188,19 @@
     setLogInterval: function (n) { return api("PUT", "/v1/settings", { log_interval_s: n }); },
     settings: function () { return api("GET", "/v1/settings"); },
     putSettings: function (body) { return api("PUT", "/v1/settings", body); },
+    capture: function () { return api("GET", "/v1/capture"); },
+    setCapture: function (on) { return api("PUT", "/v1/capture", { enabled: on }); },
+    deleteCapture: function () { return api("DELETE", "/v1/capture"); },
+    captureReview: function () { return api("GET", "/v1/capture/review"); },
     health: function () { return fetch("/v1/health", { cache: "no-store" }).then(function (r) { return r.json(); }); }
   } : {
     service: function () { return wait(50, Object.assign({ address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }, MOCK_SETTINGS)); },
     settings: function () { return wait(50, Object.assign({}, MOCK_SETTINGS)); },
     putSettings: function (body) { Object.assign(MOCK_SETTINGS, body); return wait(150, Object.assign({}, MOCK_SETTINGS)); },
+    capture: function () { return wait(50, Object.assign({}, MOCK_CAPTURE)); },
+    setCapture: function (on) { MOCK_CAPTURE.enabled = on; return wait(100, Object.assign({}, MOCK_CAPTURE)); },
+    deleteCapture: function () { MOCK_CAPTURE.bytes = 0; MOCK_CAPTURE.days = []; MOCK_CAPTURE.full = false; return wait(100, Object.assign({ deleted_files: 1 }, MOCK_CAPTURE)); },
+    captureReview: function () { return wait(100, { html: "<!DOCTYPE html><title>Traffic review (sample)</title><p>Sample review page.</p>" }); },
     devices: function () { return wait(50, []); },
     discover: function () { return wait(600, { devices: [{ host: "192.168.1.42", port: 8081, name: "CODIE", firmware: "261125204", logged_in: true }] }); },
     probe: function (host, port) { return wait(300, { host: host, port: port, logged_in: true }); },
@@ -645,6 +654,24 @@
   data.comms = { tab: "errors", entries: [], lastId: 0, generation: null, loaded: false, paused: false,
     enabled: true, content: false, repair: false, openIds: [], scrollTop: 0, kind: "", phase: "", problems: false, allDevices: false, dropped: 0, storage_errors: 0, relays: [], error: "" };
   var commsPolling = false;
+  // CR24: traffic capture (exact bytes of relayed connections, for the review page).
+  data.capture = { loaded: false, enabled: false, full: false, bytes: 0, days: [], day_cap: 0, total_cap: 0, keep_days: 7, busy: false };
+  function loadCapture() {
+    return backend.capture().then(function (r) { Object.assign(data.capture, r, { loaded: true }); render(); },
+      function (err) { data.error = err.message; render(); });
+  }
+  // While Communications is open the size held follows the capture (with the list's 2 s poll, at most every 6 s).
+  var captureCheckedAt = 0;
+  function refreshCapture() {
+    if (!data.capture.loaded || data.capture.busy || Date.now() - captureCheckedAt < 6000) return;
+    captureCheckedAt = Date.now();
+    backend.capture().then(function (r) {
+      Object.assign(data.capture, r);
+      var row = $("#capture-row");
+      if (row && !data.capture.busy) row.innerHTML = trafficCaptureRow();
+    }, function () {});
+  }
+  function mib(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB"; }
 
   function commsRows() {
     var C = data.comms;
@@ -686,7 +713,7 @@
       '<details><summary>Relay totals (aggregate, not message counts)</summary><pre id="comms-relays" class="mono">' + esc(JSON.stringify(C.relays, null, 2)) + '</pre></details>' +
       '<p class="muted small">Expand a record for identifiers and available content. Host commands and their HTTP attempts are separate records linked by correlation ID. Device events may have no matching ID. Caller addresses identify a peer, not a verified app.</p></div></div>';
   }
-  // CR26: every recording switch in one place. CR24's traffic capture joins here.
+  // CR26: every recording switch in one place, from least to most (traffic capture last, CR24).
   function recordingPanel() {
     var C = data.comms;
     return '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Recording</h2>' +
@@ -696,7 +723,20 @@
       '<span class="muted small">Message records: who talked to whom, when, and how it went (no content). ' + (C.enabled ? "Collecting." : "Stopped.") + '</span></div>' +
       '<label class="row check-row"><input type="checkbox" data-comms="content"' + (C.content ? ' checked' : '') + '> Capture message content (opt-in)</label>' +
       '<p class="muted small">Content may include private conversations and tool arguments. Sanitized previews are kept locally until cleared or displaced by newer records. Credentials and media are omitted. Content capture resets on restart; disabling it keeps existing history. JSON and streamed replies are captured only on Open27 relays, including CodieAnswers when routed through one.</p>' +
-      "</div></div>";
+      '<div id="capture-row" class="stack">' + trafficCaptureRow() + "</div></div></div>";
+  }
+  function trafficCaptureRow() {
+    var K = data.capture;
+    var held = !K.loaded ? "Reading…" : K.bytes ? mib(K.bytes) + " held" + ((K.days || []).length > 1 ? " over " + K.days.length + " days" : "") + "." : "Nothing captured.";
+    return '<label class="row check-row"><input type="checkbox" data-capture="enabled"' + (K.enabled ? ' checked' : '') + (K.busy ? ' disabled' : '') +
+      '> Capture traffic (opt-in, deepest level)</label>' +
+      '<p class="muted small" style="margin:0">Content capture keeps sanitized previews in the list below. Traffic capture keeps the exact bytes of every relayed request and reply, for the review page.</p>' +
+      '<p class="muted small" style="margin:0">This includes CODIE\'s character prompt, chat history and replies. It stays on this computer, starts with the next request, and is removed after ' +
+      K.keep_days + ' days or by Delete captures. Limits: ' + mib(K.day_cap || 0) + ' a day, ' + mib(K.total_cap || 0) + ' in all.</p>' +
+      (K.full ? '<p class="small" role="status"><b>Traffic capture is full and has stopped recording.</b> Delete captures to start again.</p>' : '') +
+      '<div class="row comms-controls"><button class="btn" data-act="capture-review"' + (K.bytes ? '' : ' disabled') + '>Open review</button>' +
+      '<button class="btn" data-act="capture-delete"' + (K.bytes ? '' : ' disabled') + '>Delete captures</button>' +
+      '<span class="muted small">' + esc(held) + '</span></div>';
   }
   function updateCommsView() {
     var root = $("#comms-rows");
@@ -729,11 +769,19 @@
       C.loaded = true; C.error = "";
       updateCommsView();
       commsPolling = false;
+      refreshCapture();
       if (reset) return pollComms(true);
     }).catch(function (err) { C.error = err.message; updateCommsView(); commsPolling = false; });
   }
   setInterval(function () { pollComms(false); }, 2000);
   document.addEventListener("change", function (e) {
+    if (e.target.dataset && e.target.dataset.capture === "enabled") {
+      var on = e.target.checked;
+      data.capture.busy = true;
+      backend.setCapture(on).then(function (r) { Object.assign(data.capture, r, { busy: false }); render(); },
+        function (err) { data.capture.busy = false; data.error = err.message; render(); });
+      return;
+    }
     var key = e.target.dataset && e.target.dataset.comms;
     if (!key) return;
     var C = data.comms;
@@ -1230,7 +1278,7 @@
   // CR18: what Memory is, and what moving it means.
   function memoryNotes(r) {
     if (data.brain.menu !== "memory") return "";
-    var notes = ['<p class="muted small" style="margin:0">Memory is the model CODIE uses after and between conversations to write summaries, update what she remembers about you and keep her diary.</p>'];
+    var notes = ['<p class="muted small" style="margin:0">Memory is the model CODIE uses after and between conversations to write summaries, update what it remembers about you and keep its diary.</p>'];
     var llm = data.brain.draft.llm || {}, llmApp = llm.target === "service" && (serviceById(llm.service_id) || {}).is_app;
     if (r.target === "language" && llmApp)
       notes.push('<div class="notice"><span><b>Memory goes to ' + esc(serviceById(llm.service_id).name) + " with Language.</b> It receives CODIE's memory requests too, " +
@@ -1345,9 +1393,9 @@
         '" min="' + f[2] + '" max="' + f[3] + '" step="0.05" value="' + esc(d.values[f[0]]) + '" placeholder="Model\'s default"><small class="muted">' + esc(f[4]) + "</small></div>";
     }).join("");
     var speak = job === "llm" ? settingPointer("Speakable replies is " + (data.service.speakable_replies !== false ? "on" : "off") +
-      " (one switch for all of Open27): emoji and markdown " + (data.service.speakable_replies !== false ? "are" : "aren't") + " taken out of her replies on the way back.") : "";
+      " (one switch for all of Open27): emoji and markdown " + (data.service.speakable_replies !== false ? "are" : "aren't") + " taken out of replies on the way back.") : "";
     var shared = job === "memory" && r.target === "language" ? " Memory uses " + s.name + " with Language; these apply to its memory requests only." : "";
-    var tip = job === "llm" ? '<p class="muted small" style="margin:0">Also worth doing in CODIE\'s app: add a line to the character\'s prompt such as “Speak in plain sentences, without emoji or formatting”, and clear her chat history, so old replies stop teaching the model the habit.</p>' : "";
+    var tip = job === "llm" ? '<p class="muted small" style="margin:0">Also worth doing in CODIE\'s app: add a line to the character\'s prompt such as “Speak in plain sentences, without emoji or formatting”, and clear the chat history, so old replies stop teaching the model the habit.</p>' : "";
     return '<div class="route-opts stack"><h4 style="margin:0">Open27\'s settings for ' + (job === "llm" ? "Language" : "Memory") + " on " + esc(s.name) + "</h4>" +
       '<p class="muted small" style="margin:0">Open27\'s relay adds these to each ' + kind + " request. Left blank, nothing is sent and the model's own default applies. Apply saves them with the rest of this menu; the next request uses them." + esc(shared) + "</p>" +
       speak + '<div class="grid-2">' + fields + "</div>" +
@@ -1387,8 +1435,8 @@
     if (ev.sent.sampling_set) parts.push(SAMPLING.filter(function (f) { return ev.sent[f[0]] != null; }).map(function (f) { return f[1].toLowerCase() + " " + ev.sent[f[0]]; }).join(", ") + " (added by Open27)");
     var sent = parts.join(", "), applied = data.brain.appliedAt, stale = applied && ev.sent_at_ms && ev.sent_at_ms < applied;
     steps.push(["Sent to the model", stale
-      ? "Waiting for her next request since you applied. Talk to CODIE. The one before Apply carried " + (sent || "no thinking or length settings") + "."
-      : (sent || "no thinking or length settings") + ", seen in Open27's relay" + (applied && ev.sent_at_ms ? " on her latest request, after you applied" : "")]);
+      ? "Waiting for CODIE's next request since you applied. Talk to CODIE. The one before Apply carried " + (sent || "no thinking or length settings") + "."
+      : (sent || "no thinking or length settings") + ", seen in Open27's relay" + (applied && ev.sent_at_ms ? " on CODIE's latest request, after you applied" : "")]);
     var rep = ev.reply;
     if (!rep) steps.push(["What came back", "Not observed yet."]);
     else {
@@ -1552,9 +1600,9 @@
     if (s.services_ignored) {
       var why = s.services_ignored_reason;
       items.push('<div class="notice error" role="alert"><span><b>' + (why === "cloud_backend"
-          ? "CODIE switched back to her cloud backend, so your services aren't being used.</b> Jobs still point at them, but she answers with CODE27's cloud. This was changed outside Open27, by CODIE herself or her own settings page."
+          ? "CODIE switched back to its cloud backend, so your services aren't being used.</b> Jobs still point at them, but CODIE answers with CODE27's cloud. This was changed outside Open27, by CODIE itself or its own settings page."
           : "CODIE's local brain isn't ready, so your services aren't being used.</b> " + (why === "AI_PROVIDER_CREDENTIAL_UNTESTED"
-            ? "She hasn't tested a service's key since it was last saved, and won't use it until her connection test passes."
+            ? "CODIE hasn't tested a service's key since it was last saved, and won't use it until its connection test passes."
             : "CODIE reports: " + esc(why || "not ready") + ".")) + "</span></div>" +
         '<div class="row"><button class="btn primary" type="button" data-act="b-backend-fix"' + deviceAttrs(data.busy || s.editable === false) +
         ">Use my services again</button></div>");
@@ -1609,9 +1657,9 @@
     var replies = '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Replies</h2>' +
       '<p class="muted small" style="margin:0">Both work on services CODIE reaches through Open27\'s relay (a server on this computer). Services CODIE reaches directly, such as Grok or CODE27\'s cloud, pass by Open27 and aren\'t changed.</p>' +
       settingRow("speakable_replies", sv.speakable_replies !== false, "Speakable replies",
-        "Takes emoji and markdown (such as *stars*) out of her spoken replies on the way back, so her voice never gets a piece without words and nothing is read out as “asterisk”. Never touches memory updates or tool calls.") +
+        "Takes emoji and markdown (such as *stars*) out of spoken replies on the way back, so the voice never gets a piece without words and nothing is read out as “asterisk”. Never touches memory updates or tool calls.") +
       settingRow("repair_responses", sv.repair_responses !== false, "Repair response formats",
-        "When a model answers a memory update in the wrong shape (for example a written [] or missing lists), puts it back in the form CODIE asked for, so the update saves. Never changes what is remembered, and never touches her spoken replies.") +
+        "When a model answers a memory update in the wrong shape (for example a written [] or missing lists), puts it back in the form CODIE asked for, so the update saves. Never changes what is remembered, and never touches spoken replies.") +
       "</div></div>";
     var reliability = '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Reliability</h2>' +
       settingRow("auto_fallback", !!sv.auto_fallback, "Fall back automatically",
@@ -1764,21 +1812,21 @@
     var parts = [];
     if (orch === "codie") {
       parts.push(appJobs.length
-        ? "<b>Your app does CODIE's " + esc(listJobs(appJobs)) + " for her</b>, using its own services for " + (appJobs.length === 1 ? "that job" : "those jobs") +
-          ". CODIE still runs her own conversation: hearing, taking turns and speaking."
-        : "<b>CODIE runs on her own.</b> None of her jobs go through your app. Your app can still message her or use her hardware.");
-      if (appJobs.length && own.length) parts.push("CODIE handles the rest herself: " + ownWhere + ".");
+        ? "<b>Your app does CODIE's " + esc(listJobs(appJobs)) + " for it</b>, using its own services for " + (appJobs.length === 1 ? "that job" : "those jobs") +
+          ". CODIE still runs its own conversation: hearing, taking turns and speaking."
+        : "<b>CODIE runs on its own.</b> None of its jobs go through your app. Your app can still message CODIE or use its hardware.");
+      if (appJobs.length && own.length) parts.push("CODIE handles the rest itself: " + ownWhere + ".");
     } else {
-      parts.push("<b>Your app drives CODIE's body:</b> when she listens, what she says and how she moves. Her own greetings and reactions are off.");
+      parts.push("<b>Your app drives CODIE's body:</b> when CODIE listens, what it says and how it moves. CODIE's own greetings and reactions are off.");
       if (appJobs.length) parts.push("CODIE's " + esc(listJobs(appJobs)) + " " + (appJobs.length === 1 ? "goes" : "go") +
         " into your app's own thinking, and your app decides whether " + (appJobs.length === 1 ? "it goes" : "they go") + " further.");
     }
     var warn = "";
     if (orch === "app" && leaving.length) {
       warn = '<div class="notice warn"><span>' + (leaving.length === JOBS.length && leaving.every(function (j) { return jobWhere(draft[j.id], draft) === "code27"; })
-        ? "<b>Your app's hands are tied for anything CODIE does herself.</b> Every job still goes to CODE27's cloud. "
+        ? "<b>Your app's hands are tied for anything CODIE does itself.</b> Every job still goes to CODE27's cloud. "
         : "<b>Your app doesn't control everything here.</b> ") +
-        "CODIE has no switch for her own listening, so she can still answer when spoken to directly, and that uses " + ownWhere + ". " +
+        "CODIE has no switch for its own listening, so it can still answer when spoken to directly, and that uses " + ownWhere + ". " +
         "Your app can't control a job that isn't assigned to it: route " + esc(listJobs(leaving)) + " to your app or your own services to change that.</span></div>";
     } else if (orch === "codie" && appJobs.length && leaving.length) {
       warn = '<div class="notice"><span>' + esc(listJobs(leaving)).replace(/^./, function (c) { return c.toUpperCase(); }) +
@@ -1842,8 +1890,8 @@
       '<div class="stack" style="margin-top:12px"><div><b>Global system prompt</b> ' + (p.system_prompt
         ? '<pre class="prompt-text mono">' + esc(p.system_prompt) + "</pre>" : '<span class="muted">empty</span>') +
       '<p class="muted small" style="margin:4px 0 0">CODIE adds this to every request to a model other than CODE27\'s own, your services included' +
-      (p.sections && p.sections.system_prompt === false && p.system_prompt ? ", but it's switched off in her prompt settings" : "") + ".</p></div>" +
-      "<div><b>What she builds into each request</b><p style=\"margin:4px 0 0\">" + esc(list(on) || "nothing") + "</p>" +
+      (p.sections && p.sections.system_prompt === false && p.system_prompt ? ", but it's switched off in CODIE's prompt settings" : "") + ".</p></div>" +
+      "<div><b>What CODIE builds into each request</b><p style=\"margin:4px 0 0\">" + esc(list(on) || "nothing") + "</p>" +
       (off.length ? '<p class="muted small" style="margin:4px 0 0">Switched off: ' + esc(list(off)) + "</p>" : "") + "</div>" +
       '<p class="muted small" style="margin:0">Change these on CODIE\'s own Lab page. Open27 only shows them.</p></div></details></div></div>';
   }
@@ -1988,7 +2036,7 @@
         b.status = st; b.draft[job] = jobRoutes[job]; render();
       }, function () {});
     } else if (a === "b-backend-fix") {
-      run("Switching CODIE back to her local backend", backend.applyRouting(data.deviceId, { routes: {} })).then(function (st) {
+      run("Switching CODIE back to its local backend", backend.applyRouting(data.deviceId, { routes: {} })).then(function (st) {
         b.status = st; render();
       }, function () {});
     } else if (a === "b-autostart") {
@@ -2059,9 +2107,9 @@
       run(reassert ? "Sending the whole setup to CODIE again" : "Applying to CODIE", step.then(function (st) {
         return orch ? backend.setInCharge(data.deviceId, orch).then(function (r) { state.mode = r.mode || (orch === "app" ? "body" : "provider"); return st; }) : st;
       })).then(function (st) {
-        // The menu stays open so "On CODIE now" can show what her next request carries.
+        // The menu stays open so "On CODIE now" can show what the next request carries.
         b.status = st; b.draft = routesFromStatus(st); b.draftOrch = null; b.relayDraft = {}; b.appliedAt = Date.now(); b.worked = null;
-        data.note = "Applied. Talk to CODIE: “On CODIE now” shows what her next request carried.";
+        data.note = "Applied. Talk to CODIE: “On CODIE now” shows what the next request carried.";
         return refreshServices();
       }).catch(function () {});
     } else if (a === "b-restore") {
@@ -2307,6 +2355,7 @@
       state.dashboard = true;
       openDiag(false);
       if (data.comms.tab === "comms" && !data.comms.paused) pollComms(false);
+      if (data.comms.tab === "comms") loadCapture();
       var heading = $("#view h1");
       if (heading) { heading.tabIndex = -1; heading.focus(); }
       return;
@@ -2354,6 +2403,18 @@
         if (r.enabled !== undefined) data.comms.enabled = r.enabled;
         render(); pollComms(true);
       }, function (err) { data.error = err.message; render(); }); return;
+    }
+    if (a === "capture-review") {
+      var win = window.open("", "_blank");  // opened now, filled when the page arrives (popup blockers)
+      backend.captureReview().then(function (r) {
+        var url = URL.createObjectURL(new Blob([r.html], { type: "text/html" }));
+        if (win) win.location = url; else window.open(url, "_blank");
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      }, function (err) { if (win) win.close(); data.error = err.message; render(); }); return;
+    }
+    if (a === "capture-delete") {
+      backend.deleteCapture().then(function (r) { Object.assign(data.capture, r); render(); },
+        function (err) { data.error = err.message; render(); }); return;
     }
     if (a === "diag-close") { state.diag = false; data.error = ""; render(); window.scrollTo(0, 0); return; }
     if (a === "auto-run") { runAutoChecks(); return; }
@@ -2656,7 +2717,7 @@
   }
 
   // Refresh where jobs run and their health every 30 s (the diagram's unapplied choices are kept), and every 5 s for
-  // five minutes after an Apply while the Language or Memory menu is open, so "On CODIE now" shows her next request.
+  // five minutes after an Apply while the Language or Memory menu is open, so "On CODIE now" shows the next request.
   var routingTick = 0;
   setInterval(function () {
     var onBrain = !state.dashboard && STEPS[state.step].key === "brain", b = data.brain;

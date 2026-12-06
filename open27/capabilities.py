@@ -39,10 +39,10 @@ class Capability:
 
 CATALOG: tuple[Capability, ...] = (
     Capability("agent.message", "agent", "Exchange one silent text turn with CODIE's own agent", notes="default: no interruption, tools, or retained history; requires CODIE orchestration in the host app"),
-    Capability("agent.speech", "agent", "CODIE speaks her reply to an agent message aloud (speech=device)"),
+    Capability("agent.speech", "agent", "CODIE speaks its reply to an agent message aloud (speech=device)"),
     Capability("agent.memory", "agent", "Keep an agent message in CODIE's chat history or memory (retention=chat/full)",
                notes="CODIE is single-user: kept messages count as the owner's own words"),
-    Capability("agent.tools", "agent", "Let CODIE use her tools while answering an agent message (tools=all)",
+    Capability("agent.tools", "agent", "Let CODIE use its tools while answering an agent message (tools=all)",
                notes="an outside app's message can then trigger device and external tool actions"),
     Capability("agent.cancel", "agent", "Check or cancel a running agent turn"),
     Capability("conversation.state", "system", "Read whether CODIE is idle, listening, thinking or talking"),

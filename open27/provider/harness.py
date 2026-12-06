@@ -321,7 +321,7 @@ class ProviderSetup:
                 return await call()
             except (errors.DeviceBusy, errors.Conflict):  # the spec: an active conversation blocks AI config with 409
                 if attempt == self.busy_retries:
-                    raise errors.DeviceBusy("CODIE is busy (probably in a conversation). Try again when she's idle.",
+                    raise errors.DeviceBusy("CODIE is busy (probably in a conversation). Try again when it's idle.",
                                             code="DEVICE_BUSY", retryable=True)
                 await asyncio.sleep(self.busy_delay)
         raise AssertionError("unreachable")

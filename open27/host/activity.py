@@ -64,8 +64,8 @@ def describe(event: dict[str, Any]) -> tuple[str, str] | None:
             names = ", ".join(JOB_NAMES.get(j, j) for j in data.get("jobs") or []) or "its jobs"
             if data.get("reason") and data.get("reason") != "cloud_backend":
                 return "warning", f"CODIE's local brain isn't ready ({data['reason']}), so the services chosen for {names} aren't being used"
-            return "warning", f"CODIE is on her cloud backend, so the services chosen for {names} aren't being used"
-        return "info", "CODIE's local backend is back: the services chosen for her jobs are used again"
+            return "warning", f"CODIE is on its cloud backend, so the services chosen for {names} aren't being used"
+        return "info", "CODIE's local backend is back: the services chosen for its jobs are used again"
     if topic == "in_charge.changed":
         who_leads = "your app" if data.get("in_charge") == "app" else "CODIE"
         if data.get("reason") == "app_timeout":

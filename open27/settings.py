@@ -137,7 +137,7 @@ class Settings:
 
     @property
     def repair_responses(self) -> bool:
-        """The maintenance response adapter (CR16): puts CODIE's memory updates back in the form she asked for
+        """The maintenance response adapter (CR16): puts CODIE's memory updates back in the form CODIE asked for
         when a model gets the shape wrong. On by default (CR26), so nobody has to find it before memory works;
         an explicit off is kept across restarts."""
         return self._load().get("repair_responses", True) is not False
@@ -163,4 +163,16 @@ class Settings:
     def speakable_replies(self, value: bool) -> None:
         data = self._load()
         data["speakable_replies"] = bool(value)
+        self._save(data)
+
+    @property
+    def relay_capture(self) -> bool:
+        """Traffic capture (CR24): record every byte of each relayed connection, for diagnosis. Off by default:
+        the bytes include CODIE's character prompt, chat history and replies."""
+        return self._load().get("relay_capture", False) is True
+
+    @relay_capture.setter
+    def relay_capture(self, value: bool) -> None:
+        data = self._load()
+        data["relay_capture"] = bool(value)
         self._save(data)

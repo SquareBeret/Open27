@@ -49,6 +49,7 @@ from ..launcher import build_fingerprint
 from ..provider import CAPABILITIES, ServiceStore, address_toward, catalog_choices
 from ..provider.harness import LOCAL_SERVER, with_api_path
 from ..provider.relay import RelayManager, check_reachable, split_target
+from ..provider.relay_capture import TrafficCapture
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
 from ..transport.client import DEFAULT_PORT, DeviceClient
@@ -135,6 +136,7 @@ class Service:
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self.activity = ActivityLog(Path(self.store.path).parent / "activity.jsonl")
         self.monitor = Monitor(Path(self.store.path).parent / "comms.json")
+        self.capture = TrafficCapture(Path(self.store.path).parent / "capture", lambda: self.settings.relay_capture)
         self.monitor.secrets.add(self.settings.token)
         legacy = self.services.take_legacy_speakable()  # CR26: Speakable moved from each service to one setting
         if not self.settings.speakable_set:
@@ -226,6 +228,7 @@ class Service:
         relay.adapter_enabled = lambda: self.monitor.repair_generation if self.monitor.repair else 0
         relay.capture_content = lambda: (self.monitor.content and self.monitor.enabled, self.monitor.generation)
         relay.request_options = lambda sid=service_id: self._request_options(sid)
+        relay.capture = lambda: self.capture
         self.services.set_relay(service_id, f"{relay.listen_host}:{relay.listen_port}", relay.listen_port)
         return relay.info()
 
@@ -476,6 +479,23 @@ def create_app(service: Service | None = None) -> Starlette:
             raise errors.InvalidRequest("'since' and 'limit' must be whole numbers")
         entries = svc.activity.query(device_id=q.get("device_id") or None, level=level, since=since, limit=limit)
         return JSONResponse({"entries": entries, "interval_s": svc.settings.log_interval_s})
+
+    async def capture(request: Request) -> Response:
+        """Traffic capture (CR24): GET status, PUT {"enabled": bool}, DELETE removes everything captured."""
+        if request.method == "PUT":
+            body = await _json(request)
+            if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                raise errors.InvalidRequest("Use a boolean 'enabled'")
+            svc.settings.relay_capture = body["enabled"]
+        elif request.method == "DELETE":
+            return JSONResponse({"deleted_files": svc.capture.delete_all(), **svc.capture.status()})
+        return JSONResponse(svc.capture.status())
+
+    async def capture_review(request: Request) -> Response:
+        day = request.query_params.get("day") or None
+        if day is not None and not (len(day) == 8 and day.isdigit()):
+            raise errors.InvalidRequest("'day' must be YYYYMMDD")
+        return JSONResponse({"html": svc.capture.review_html(day)})
 
     async def comms(request: Request) -> Response:
         if request.method == "DELETE":
@@ -1023,6 +1043,8 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/devices/{device_id}/online", guarded(device_online)),
         Route("/v1/log", guarded(activity_log)),
         Route("/v1/comms", guarded(comms), methods=["GET", "PUT", "DELETE"]),
+        Route("/v1/capture", guarded(capture), methods=["GET", "PUT", "DELETE"]),
+        Route("/v1/capture/review", guarded(capture_review), methods=["GET"]),
         Route("/v1/devices/{device_id}/setup", guarded(put_setup), methods=["PUT"]),
         Route("/v1/devices/{device_id}/provider/latest-error", guarded(provider_latest_error)),
         Route("/v1/devices/{device_id}/capabilities", guarded(capabilities)),

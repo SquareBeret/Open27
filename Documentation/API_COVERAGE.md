@@ -37,9 +37,9 @@ Open27 is the bridge between host apps and CODIE, not a replacement for CODIE's 
 
 **Coop: lending tools to CODIE.** CODIE has a native external-tools system: `tool-integrations` (4 operations) registers up to 16 tools (protocol v1), and CODIE calls them over the executor WebSocket (`/v1/ws/tool-integrations/{id}/executor`), expecting `succeeded`, `failed` or `needs_clarification`. It isn't MCP. Open27 would hold the WebSocket and pass calls to the host app. Still open: how the host app receives calls (plain HTTP, or MCP to let any MCP tool server lend tools), schemas, effects and permissions, async results, cancellation. Registered tools are frozen into each new conversation session.
 
-**Data hooks: chat images, memory, history.** For a host app that wants CODIE to keep little of her own memory, and for a "what has CODIE photographed" audit: `resources/user/chat-images`, memory cards (4), chat history (6), diary (4). They read and delete the owner's data, so each needs a deliberate permission design first.
+**Data hooks: chat images, memory, history.** For a host app that wants CODIE to keep little of its own memory, and for a "what has CODIE photographed" audit: `resources/user/chat-images`, memory cards (4), chat history (6), diary (4). They read and delete the owner's data, so each needs a deliberate permission design first.
 
-**Prompt and persona settings** (`system-prompt`, `prompt-settings`, `about-me`, `ai-language`: 6 left; the two reads are used, CR18). Writing them is relevant only if a host app should reshape CODIE's own persona. Today a host app that wants to be CODIE's brain does it by taking her language job through routing instead.
+**Prompt and persona settings** (`system-prompt`, `prompt-settings`, `about-me`, `ai-language`: 6 left; the two reads are used, CR18). Writing them is relevant only if a host app should reshape CODIE's own persona. Today a host app that wants to be CODIE's brain does it by taking CODIE's language job through routing instead.
 
 **Streaming turns.** The turn-audio WebSocket (`/v1/ws/chat/turns/{id}/audio`) and `input/complete` would let an app stream speech into a turn or receive CODIE's reply as audio. Not needed yet.
 
@@ -51,8 +51,8 @@ Spec provenance: the saved spec (2026-11-26) lists 161 operations; the 1.6.0 upd
 
 ## Facts to establish on hardware
 
-- **What CODIE sends to the brain.** Capture one language request through the relay: system prompt, memory, history, tool list, images. This decides how a host app should handle CODIE's context when it takes her language job, and whether she offers her device tools through function calling.
-- **Camera use.** CODIE comments on the room and on people, so she photographs during conversation, and those pictures go to the vision job. The spec also lists `realtime_conversation` and `live_conversation` capabilities, which may stream video. Confirm which happens and when.
+- **What CODIE sends to the brain.** Capture one language request through the relay: system prompt, memory, history, tool list, images. This decides how a host app should handle CODIE's context when it takes CODIE's language job, and whether CODIE offers its device tools through function calling.
+- **Camera use.** CODIE comments on the room and on people, so it photographs during conversation, and those pictures go to the vision job. The spec also lists `realtime_conversation` and `live_conversation` capabilities, which may stream video. Confirm which happens and when.
 - **Chat images.** Can the folder be listed, or only fetched by ID? This decides whether an audit is possible.
 - **Background connections.** With every job local and the device's internet blocked: does conversation still work, and what does CODIE try to reach? Pairing requires a signed-in device (`DEVICE_NOT_LOGGED_IN`), so the account can't be avoided.
 - **The new CR13 commands:** state transitions, cancel, `voice.say`, spoken replies, retention.
@@ -79,7 +79,7 @@ Any of these can be wrapped later if a host app needs to drive it (for example, 
 
 ## Not available in the API
 
-- Switching off CODIE's own listening or wake word. A host app that orchestrates can't stop her answering when spoken to directly.
+- Switching off CODIE's own listening or wake word. A host app that orchestrates can't stop CODIE answering when spoken to directly.
 - A live microphone feed (only the 30-second recorder).
 - Camera frames for a client.
 - Base rotation or motor control.

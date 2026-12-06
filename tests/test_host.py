@@ -416,6 +416,24 @@ class NativeRoutingServiceTests(ServiceCase):
         sid = svc.services.create("custom_openai_compatible", "Ollama", base_url="http://127.0.0.1:11434/v1", relay=True)["id"]
         self.assertFalse(svc._request_options(sid)["speakable"])
 
+    def test_traffic_capture_switch_review_and_delete(self):
+        self.assertEqual(self.http.get("/v1/capture").status_code, 401)
+        body = self.http.get("/v1/capture", headers=self.auth).json()
+        self.assertFalse(body["enabled"], "traffic capture is off until the owner turns it on (CR24)")
+        self.assertEqual(self.http.put("/v1/capture", json={"enabled": "yes"}, headers=self.auth).status_code, 400)
+        self.assertEqual(self.http.put("/v1/capture", json={"enabled": True, "x": 1}, headers=self.auth).status_code, 400)
+        self.assertTrue(self.http.put("/v1/capture", json={"enabled": True}, headers=self.auth).json()["enabled"])
+        capture = self.app.state.service.capture
+        capture.record("c1", "open", b"peer 127.0.0.1")
+        capture.record("c1", "from_codie", b'POST / HTTP/1.1\r\n\r\n{"messages":[{"role":"user","content":"hello there"}]}')
+        page = self.http.get("/v1/capture/review", headers=self.auth).json()["html"]
+        self.assertIn("hello there", page)
+        self.assertEqual(self.http.get("/v1/capture/review?day=bad", headers=self.auth).status_code, 400)
+        gone = self.http.delete("/v1/capture", headers=self.auth).json()
+        self.assertEqual(gone["deleted_files"], 1)
+        self.assertEqual(gone["bytes"], 0)
+        self.assertFalse(self.http.put("/v1/capture", json={"enabled": False}, headers=self.auth).json()["enabled"])
+
 
 class RelayServiceTests(ServiceCase):
     """CR9: a relayed service (server on this computer only) through the service."""
