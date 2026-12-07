@@ -16,7 +16,7 @@ You need Python 3.10 or later, and a CODIE on the same network as your computer.
 
 1. **Install** with [pipx](https://pipx.pypa.io/), which keeps Open27 in its own space:
    ```
-   pipx install https://github.com/SquareBeret/open27/releases/download/v0.1.0/open27-0.1.0-py3-none-any.whl
+   pipx install https://github.com/SquareBeret/open27/releases/download/v0.2.0/open27-0.2.0-py3-none-any.whl
    ```
    Plain `pip install` with the same address also works.
 2. **Add a desktop shortcut** (optional): `open27 shortcut`. Double-click it to start Open27.
@@ -29,7 +29,7 @@ Afterwards, the dashboard shows where each of CODIE's jobs runs. **Testing & dia
 
 All of these need Python 3.10 or later too.
 
-- **From the downloaded package:** on the [releases page](https://github.com/SquareBeret/open27/releases), download `open27-0.1.0-py3-none-any.whl` (the ready-built package), then in that folder run `pip install open27-0.1.0-py3-none-any.whl` (or `pipx install` with the file name). Handy for installing offline or checking the file first: `SHA256SUMS.txt` lists its checksum.
+- **From the downloaded package:** on the [releases page](https://github.com/SquareBeret/open27/releases), download `open27-0.2.0-py3-none-any.whl` (the ready-built package), then in that folder run `pip install open27-0.2.0-py3-none-any.whl` (or `pipx install` with the file name). Handy for installing offline or checking the file first: `SHA256SUMS.txt` lists its checksum.
 - **From the source code:** download **Source code (zip)** from the release page, or clone the repository, then in the project folder run `pip install .`. Use this to read or change the code.
 
 The **Source code** archives on a release are the project files, not the ready-built package; pip builds them when it installs.
@@ -58,7 +58,7 @@ The vendor's API specification isn't redistributed here; it's available from you
 
 ## Good to know
 
-- **Status: first release (0.1.0).** Confirmed on a real CODIE: voice capture and playback, brightness, showing images, the light switch and light patterns, animations, suspending CODIE's own conversation, and routing jobs to local and cloud services. Some body controls documented by CODE27 (blend shapes, expressions, outfits, character switching) are not yet confirmed on hardware.
+- **Status: 0.2.0.** Confirmed on a real CODIE: voice capture and playback, brightness, showing images, the light switch and light patterns, animations, suspending CODIE's own conversation, routing jobs to local and cloud services, and Language and Memory on a local model (`qwen3:14b` through Ollama) with speakable replies and memory repair. Some body controls documented by CODE27 (blend shapes, expressions, outfits, character switching) are not yet confirmed on hardware.
 - **Privacy.** The setup page and service run on your computer, and the page makes no requests outside it. Where CODIE's jobs go is up to you. API keys for saved services are kept in a settings file in your user profile; moving them to the system keychain is planned.
 - **Pairing** gives Open27 the same access to CODIE as you have, so treat the host token like a password.
 

@@ -6,7 +6,7 @@
 
 """Open27: bring your own brain to a CODE27 / CODIE companion device."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .credentials import CredentialStore, DeviceCredentials
 from .transport.client import DeviceClient, Result

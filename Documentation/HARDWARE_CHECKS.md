@@ -163,3 +163,17 @@ Live check 2026-12-05 against Ollama 0.32 on this computer, through a relay of i
 | Sampling values | **fixed** | Not sent during the check: the setup page saved sampling values only with a separate button, and its buttons closed the menu. Fixed in CR23: one Apply per job menu saves them with the route; the next request's values show under "On CODIE now" |
 | Open item | not reproduced | One memory request at 09:49 was held about 30 s (the repair's wait limit) before the conversation that followed failed. Not seen again; suspected overlapping connections. Watch for it with CR24's capture |
 | Old history | note | Replies saved before the cleanup kept teaching the model emoji until they left the history; CR25 adds a one-time clean-up of recent chat history |
+
+## Stage 8: Traffic capture and chat-history clean-up (CR24, CR25)
+
+Checked 2026-12-06 with CODIE on `qwen3:14b` through Open27's relay.
+
+| Check | Result | Notes |
+|---|---|---|
+| Traffic capture on | **pass** | Every relayed request recorded from the next connection on; 14 requests in a few turns, all complete |
+| Review page | **pass** | One card per request. Each turn is several requests on one connection: conversation 1–4 s, memory changes 0.5–3 s, diary update about 3 s, background update 14–15 s |
+| What the review showed | **observed** | qwen sent an empty reply (no text, no tool call) to a diary update; CODIE then re-ran the same three memory requests about a minute later and the diary update worked. Open27 can't repair an empty reply |
+| Delete captures, switch off | **pass** | Capture files removed; nothing written afterwards |
+| 30 s hold from stage 7 | not seen | No held reply in the capture or in the CR23 recording when read per request |
+| Clean-up: read and check | **pass** | Pairing credentials read the chat history (slot 5, 685 records). Checking the last 200 flagged 15 older replies (markdown, emoji, repeats); the last 63, about what CODIE sends, were clean |
+| Clean-up: remove | not yet checked | Deleting records with pairing credentials hasn't been tried on hardware |

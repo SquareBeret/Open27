@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open27"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bring your own brain to a CODE27 / CODIE companion device: a sovereign-first client and bridge for the CODE27 Local Network API."
 readme = "README.md"
 requires-python = ">=3.10"

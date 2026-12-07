@@ -11,8 +11,6 @@ Open27 is delivered in four stages. Each one is a complete, testable piece of wo
 
 ## Next release
 
-- **Open27 message monitor (proposed).** See [Pathfinder CR15 specification](CR-001-MESSAGE-MONITOR.md) for commands, responses, device events and relay counters handled by Open27. Network sniffing and direct CODIE/cloud monitoring remain out of scope.
-
 - **API keys in the OS keychain.** Keep saved services' API keys in Windows Credential Manager, the macOS Keychain or the Linux secret service (via the `keyring` package) instead of `services.json`, with a fallback to the file where no keychain exists (headless Linux, Raspberry Pi) and a one-time move of existing keys. Key access is already confined to `ServiceStore.key()` and its `api_key` arguments.
 - **Sovereignty checks on hardware.** With all four jobs on local services: does conversation work with CODIE's internet blocked (R7), and which outside addresses does CODIE contact? Also: does CODIE still answer when spoken to directly while the app leads?
 
@@ -20,5 +18,5 @@ See [REQUIREMENTS.md](REQUIREMENTS.md) for the full requirement list and [HOST_C
 
 ## Status
 
-- **Stages 1–4: delivered in v0.1.0** (see [CHANGELOG.md](../CHANGELOG.md)).
+- **Stages 1–4: delivered in v0.1.0.** v0.2.0 adds local-model fixes (speakable replies, memory repair, per-job thinking and sampling, chat-history clean-up), cooperation hooks and app pairing, a Settings tab, the Communications monitor and traffic capture (see [CHANGELOG.md](../CHANGELOG.md)).
 - Next: the items under "Next release" above.
