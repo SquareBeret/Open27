@@ -90,6 +90,12 @@
     { id: "openai", name: "OpenAI", capabilities: ["llm", "vlm", "asr", "tts"], default_base_url: "https://api.openai.com/v1", editable_base_url: false, key: "required" },
     { id: "xai", name: "xAI (Grok)", capabilities: ["llm", "vlm"], default_base_url: "https://api.x.ai/v1", editable_base_url: false, key: "required" }];
   var MOCK_SETTINGS = { speakable_replies: true, repair_responses: true, auto_fallback: false, log_interval_s: 30 };
+  var MOCK_FOUND = [
+    { chat_id: "chat_1", created_at: "2026-12-06T01:53:10Z", content: "Hi! The *Ember Sweep* sensors are twitching 🌟", reasons: ["formatting"],
+      why: ["Has emoji or markdown, which a voice reads out and the model copies"], answered: { chat_id: "chat_0", content: "Hello" } },
+    { chat_id: "chat_3", created_at: "2026-12-06T01:55:02Z", content: "All quiet on the shelf tonight, nothing moving at all.", reasons: ["repeat"],
+      why: ["Nearly the same as an earlier reply"], answered: { chat_id: "chat_2", content: "Anything happening?" } }
+  ];
   var MOCK_CAPTURE = { enabled: false, full: false, bytes: 1572864, days: ["20261206"], day_cap: 67108864, total_cap: 268435456, keep_days: 7 };
   var MOCK_SERVICES = [
     { id: "s-ollama", name: "Ollama on my PC", provider_id: "custom_openai_compatible", base_url: "http://192.168.1.20:11434/v1", is_app: false, has_key: false },
@@ -192,6 +198,8 @@
     setCapture: function (on) { return api("PUT", "/v1/capture", { enabled: on }); },
     deleteCapture: function () { return api("DELETE", "/v1/capture"); },
     captureReview: function () { return api("GET", "/v1/capture/review"); },
+    cleanupScan: function (id, limit) { return api("POST", "/v1/devices/" + id + "/history-cleanup/scan", { limit: limit }); },
+    cleanupApply: function (id, body) { return api("POST", "/v1/devices/" + id + "/history-cleanup/apply", body); },
     health: function () { return fetch("/v1/health", { cache: "no-store" }).then(function (r) { return r.json(); }); }
   } : {
     service: function () { return wait(50, Object.assign({ address: "http://127.0.0.1:2727", mode: "body", token_hint: "o27_9f3…b71a" }, MOCK_SETTINGS)); },
@@ -201,6 +209,11 @@
     setCapture: function (on) { MOCK_CAPTURE.enabled = on; return wait(100, Object.assign({}, MOCK_CAPTURE)); },
     deleteCapture: function () { MOCK_CAPTURE.bytes = 0; MOCK_CAPTURE.days = []; MOCK_CAPTURE.full = false; return wait(100, Object.assign({ deleted_files: 1 }, MOCK_CAPTURE)); },
     captureReview: function () { return wait(100, { html: "<!DOCTYPE html><title>Traffic review (sample)</title><p>Sample review page.</p>" }); },
+    cleanupScan: function (id, limit) { return wait(300, { slot: 5, checked: Math.min(limit, 203), limit: limit, found: MOCK_FOUND.slice() }); },
+    cleanupApply: function (id, body) {
+      MOCK_FOUND = MOCK_FOUND.filter(function (f) { return body.chat_ids.indexOf(f.chat_id) < 0; });
+      return wait(300, { removed: body.chat_ids.length, not_removed: 0, backup: "C:\\Users\\you\\AppData\\Roaming\\Open27\\cleanup\\removed-sample.json" });
+    },
     devices: function () { return wait(50, []); },
     discover: function () { return wait(600, { devices: [{ host: "192.168.1.42", port: 8081, name: "CODIE", firmware: "261125204", logged_in: true }] }); },
     probe: function (host, port) { return wait(300, { host: host, port: port, logged_in: true }); },
@@ -775,6 +788,12 @@
   }
   setInterval(function () { pollComms(false); }, 2000);
   document.addEventListener("change", function (e) {
+    if (e.target.dataset && (e.target.dataset.cleanupTick || e.target.dataset.cleanup === "pairs")) {
+      if (e.target.dataset.cleanupTick) data.cleanup.ticked[e.target.dataset.cleanupTick] = e.target.checked;
+      else data.cleanup.pairs = e.target.checked;
+      render();
+      return;
+    }
     if (e.target.dataset && e.target.dataset.capture === "enabled") {
       var on = e.target.checked;
       data.capture.busy = true;
@@ -1652,6 +1671,69 @@
     return '<label class="row check-row" style="align-items:flex-start;gap:10px"><input type="checkbox" data-setting="' + key + '"' + (on ? " checked" : "") +
       (data.busy ? " disabled" : "") + '><span><b>' + esc(title) + '</b><br><span class="muted small">' + text + "</span></span></label>";
   }
+  // CR25: clean up recent chat history, a one-time action (Settings > Maintenance).
+  data.cleanup = { phase: "idle", scan: null, ticked: {}, pairs: false, result: null, error: "" };
+  function cleanupIds() {
+    var K = data.cleanup, ids = [];
+    ((K.scan && K.scan.found) || []).forEach(function (f) {
+      if (!K.ticked[f.chat_id]) return;
+      ids.push(f.chat_id);
+      if (K.pairs && f.answered && ids.indexOf(f.answered.chat_id) < 0) ids.push(f.answered.chat_id);
+    });
+    return ids;
+  }
+  function cleanupScan(limit) {
+    var K = data.cleanup;
+    K.phase = "scanning"; K.error = ""; K.result = null; render();
+    backend.cleanupScan(data.deviceId, limit).then(function (r) {
+      K.scan = r; K.ticked = {}; K.phase = "preview";
+      (r.found || []).forEach(function (f) { K.ticked[f.chat_id] = true; });
+      render();
+    }, function (err) { K.phase = "idle"; K.error = err.message; render(); });
+  }
+  function maintenancePanel() {
+    var K = data.cleanup, body;
+    var intro = '<h3 style="margin:0">Clean up recent chat history</h3>' +
+      '<p class="muted small" style="margin:0">Use this when CODIE keeps repeating something broken, such as symbols read aloud, stray formatting, or the same odd phrase turn after turn. ' +
+      "CODIE learns from its recent chat history, so one bad reply can keep coming back.</p>" +
+      '<p class="muted small" style="margin:0">This checks the last 60 messages (about what CODIE sends the model each turn), shows you the ones likely to be causing it, and removes only the ones you confirm.</p>';
+    if (!data.deviceId) {
+      body = '<p class="muted small">Pair CODIE first.</p>';
+    } else if (K.phase === "scanning" || K.phase === "removing") {
+      body = '<p class="small" role="status">' + (K.phase === "scanning" ? "Checking recent messages…" : "Removing the chosen messages…") + "</p>";
+    } else if (K.phase === "done") {
+      var R = K.result || {};
+      body = '<p class="small" role="status"><b>Removed ' + R.removed + " message" + (R.removed === 1 ? "" : "s") + ".</b> CODIE won't send " +
+        (R.removed === 1 ? "it" : "them") + " to the model again." +
+        (R.not_removed ? " " + R.not_removed + " couldn't be removed" + (R.error ? " (" + esc(R.error.message) + ")" : "") + ". Try again when CODIE is idle." : "") + "</p>" +
+        (R.backup ? '<p class="muted small" style="margin:0">A copy of the removed text is kept on this computer: <span class="mono">' + esc(R.backup) + "</span></p>" : "") +
+        '<div class="row"><button class="btn" type="button" data-act="cleanup-reset">Done</button></div>';
+    } else if (K.phase === "preview") {
+      var found = K.scan.found || [], n = cleanupIds().length;
+      var more = K.scan.limit < 1000 ? '<button class="btn" type="button" data-act="cleanup-wider">Check further back (' + (K.scan.limit < 200 ? 200 : 1000) + " messages)</button>" : "";
+      if (!found.length) {
+        body = '<p class="small" role="status">Nothing found in the last ' + K.scan.checked + " messages.</p>" +
+          '<div class="row"><button class="btn" type="button" data-act="cleanup-reset">Done</button>' + more + "</div>";
+      } else {
+        body = '<p class="small" role="status"><b>Found ' + found.length + " message" + (found.length === 1 ? "" : "s") + " that may be causing this</b> (checked the last " + K.scan.checked + "). Untick any you want to keep.</p>" +
+          found.map(function (f) {
+            return '<label class="row check-row" style="align-items:flex-start;gap:10px"><input type="checkbox" data-cleanup-tick="' + esc(f.chat_id) + '"' + (K.ticked[f.chat_id] ? " checked" : "") + ">" +
+              '<span style="flex:1"><span class="muted small">' + esc(when(Date.parse(f.created_at) || Date.now())) + " · " + esc((f.why || []).join("; ")) + "</span>" +
+              '<blockquote style="margin:4px 0;white-space:pre-wrap">' + esc(f.content.length > 400 ? f.content.slice(0, 400) + "…" : f.content) + "</blockquote>" +
+              (f.answered ? '<span class="muted small">Answering: “' + esc(f.answered.content.length > 120 ? f.answered.content.slice(0, 120) + "…" : f.answered.content) + "”</span>" : "") +
+              "</span></label>";
+          }).join("") +
+          '<label class="row check-row"><input type="checkbox" data-cleanup="pairs"' + (K.pairs ? " checked" : "") + "> Also remove the message each one answered, so the history stays in question-and-answer pairs</label>" +
+          '<p class="small" style="margin:0"><b>Removed messages can\'t be put back into CODIE.</b> Open27 keeps a copy of their text on this computer.</p>' +
+          '<div class="row"><button class="btn primary" type="button" data-act="cleanup-apply"' + (n ? "" : " disabled") + ">Remove " + n + " message" + (n === 1 ? "" : "s") + "</button>" +
+          '<button class="btn" type="button" data-act="cleanup-reset">Cancel</button>' + more + "</div>";
+      }
+    } else {
+      body = (K.error ? '<p class="small" role="alert">' + esc(K.error) + "</p>" : "") +
+        '<div class="row"><button class="btn" type="button" data-act="cleanup-scan">Find problem messages…</button></div>';
+    }
+    return '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Maintenance</h2>' + intro + body + "</div></div>";
+  }
   function settingsView() {
     var sv = data.service, b = data.brain;
     var replies = '<div class="panel"><div class="panel-body stack"><h2 style="margin:0">Replies</h2>' +
@@ -1669,7 +1751,7 @@
       "</div></div>";
     return '<div><p class="eyebrow">Open27</p><h1>Settings</h1><p class="lede">How Open27 behaves while CODIE runs. ' +
       "Where each job runs, and its thinking and sampling, are set per job in “Who does the thinking”. Recording and logs are in Diagnostics.</p></div>" +
-      messages() + replies + reliability +
+      messages() + replies + reliability + maintenancePanel() +
       '<div class="row"><button class="btn primary" type="button" data-act="diag-close">' + (state.dashboard ? "Back to dashboard" : "Back") + "</button></div>";
   }
   // A pointer left where a switch used to be: shows its state and opens Settings.
@@ -2411,6 +2493,18 @@
         if (win) win.location = url; else window.open(url, "_blank");
         setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
       }, function (err) { if (win) win.close(); data.error = err.message; render(); }); return;
+    }
+    if (a === "cleanup-scan") { cleanupScan(60); return; }
+    if (a === "cleanup-wider") { cleanupScan(data.cleanup.scan.limit < 200 ? 200 : 1000); return; }
+    if (a === "cleanup-reset") { data.cleanup = { phase: "idle", scan: null, ticked: {}, pairs: false, result: null, error: "" }; render(); return; }
+    if (a === "cleanup-apply") {
+      var K = data.cleanup, ids = cleanupIds();
+      if (!ids.length) return;
+      K.phase = "removing"; render();
+      backend.cleanupApply(data.deviceId, { chat_ids: ids, slot: K.scan.slot, limit: K.scan.limit }).then(function (r) {
+        K.result = r; K.phase = "done"; render();
+      }, function (err) { K.phase = "preview"; data.error = err.message; render(); });
+      return;
     }
     if (a === "capture-delete") {
       backend.deleteCapture().then(function (r) { Object.assign(data.capture, r); render(); },

@@ -49,6 +49,7 @@ from ..launcher import build_fingerprint
 from ..provider import CAPABILITIES, ServiceStore, address_toward, catalog_choices
 from ..provider.harness import LOCAL_SERVER, with_api_path
 from ..provider.relay import RelayManager, check_reachable, split_target
+from ..provider import cleanup
 from ..provider.relay_capture import TrafficCapture
 from ..settings import Settings
 from ..transport import discovery, errors, pairing
@@ -496,6 +497,28 @@ def create_app(service: Service | None = None) -> Starlette:
         if day is not None and not (len(day) == 8 and day.isdigit()):
             raise errors.InvalidRequest("'day' must be YYYYMMDD")
         return JSONResponse({"html": svc.capture.review_html(day)})
+
+    async def history_cleanup_scan(request: Request) -> Response:
+        """Clean up recent chat history (CR25), step 1: the preview. Changes nothing on CODIE."""
+        body = await _json(request) if await request.body() else {}
+        limit = body.get("limit", cleanup.RECENT)
+        if set(body) - {"limit"} or type(limit) is not int or not 1 <= limit <= cleanup.MAX_RECENT:
+            raise errors.InvalidRequest(f"Optional 'limit': a whole number of records, 1-{cleanup.MAX_RECENT}")
+        return JSONResponse(await cleanup.scan(svc.device(request.path_params["device_id"]).client, limit))
+
+    async def history_cleanup_apply(request: Request) -> Response:
+        """Step 2: delete the chosen records (saved to a local file first)."""
+        device_id = request.path_params["device_id"]
+        body = await _json(request)
+        ids, slot, limit = body.get("chat_ids"), body.get("slot"), body.get("limit", cleanup.RECENT)
+        if set(body) - {"chat_ids", "slot", "limit"} or not isinstance(ids, list) or not ids                 or not all(isinstance(i, str) and i for i in ids) or type(slot) is not int                 or type(limit) is not int or not 1 <= limit <= cleanup.MAX_RECENT:
+            raise errors.InvalidRequest("Send 'chat_ids' (from the check), 'slot' and optionally 'limit'")
+        result = await cleanup.apply(svc.device(device_id).client, ids, slot=slot, limit=limit,
+                                     backup_dir=Path(svc.store.path).parent / "cleanup")
+        svc.publish({"source": "open27", "topic": "history.cleanup", "device_id": device_id, "at_ms": int(time.time() * 1000),
+                     "data": {"removed": result["removed"], "not_removed": result["not_removed"],
+                              "error": (result.get("error") or {}).get("message", "")}})
+        return JSONResponse(result)
 
     async def comms(request: Request) -> Response:
         if request.method == "DELETE":
@@ -1044,6 +1067,8 @@ def create_app(service: Service | None = None) -> Starlette:
         Route("/v1/log", guarded(activity_log)),
         Route("/v1/comms", guarded(comms), methods=["GET", "PUT", "DELETE"]),
         Route("/v1/capture", guarded(capture), methods=["GET", "PUT", "DELETE"]),
+        Route("/v1/devices/{device_id}/history-cleanup/scan", guarded(history_cleanup_scan), methods=["POST"]),
+        Route("/v1/devices/{device_id}/history-cleanup/apply", guarded(history_cleanup_apply), methods=["POST"]),
         Route("/v1/capture/review", guarded(capture_review), methods=["GET"]),
         Route("/v1/devices/{device_id}/setup", guarded(put_setup), methods=["PUT"]),
         Route("/v1/devices/{device_id}/provider/latest-error", guarded(provider_latest_error)),

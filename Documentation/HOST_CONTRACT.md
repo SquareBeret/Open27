@@ -334,6 +334,19 @@ While on, each relayed connection's four directions (`from_codie`, `to_server`, 
 
 **Privacy:** the bytes include CODIE's character prompt, chat history, memories and replies, and any credentials the relayed request carries (the relay itself adds none; the review page hides `Authorization`, `X-Api-Key`, `Api-Key` and `Cookie` values, the files do not). They stay on this computer, under the same token protection as the rest of the API. Only relayed connections are captured.
 
+### Clean up recent chat history (CR25)
+
+A one-time action in Settings > Maintenance, for when CODIE keeps repeating something broken. CODIE sends its recent chat history with every conversation request, so one bad reply keeps teaching the model the same habit until it falls out of the history. Nothing runs automatically.
+
+| Interface | Behavior |
+|---|---|
+| `POST /v1/devices/{id}/history-cleanup/scan` | Optional `{"limit": n}` (records, 1–1000, default 60: about what CODIE sends with each conversation request; older replies aren't sent to the model). Reads the newest records of CODIE's current slot and returns `{slot, checked, limit, found}`. Changes nothing. |
+| `POST /v1/devices/{id}/history-cleanup/apply` | `{"chat_ids": [...], "slot": n, "limit": n}` from the scan. Refused with a conflict, removing nothing, if CODIE switched character or a chosen record is no longer among the newest `limit`. Saves the chosen records' text to `cleanup/removed-<time>-slot<n>.json` next to `service.json`, then deletes them in batches of at most 500. Returns `removed`, `not_removed`, `backup`, and `error` when CODIE refused part way (for example while it is busy). Each clean-up adds an Activity log line. |
+
+`found` lists assistant text replies, oldest first, each with `chat_id`, `created_at`, `content`, `reasons` (`formatting`: emoji or markdown, by the same test as Speakable replies; `empty`: no letters or digits; `repeat`: at least 90% the same as an earlier reply in the window, for replies of 25 characters or more), `why` (plain text for each reason) and `answered`: the user message just before it, if any, which the page can remove with it. User, system and non-text records are never flagged.
+
+CODIE has no way to edit a saved message or put one back: removal is final, and deleting a record also updates CODIE's running conversation context. The backup file holds private conversation text, stays on this computer and is not a restore.
+
 
 ### Optional maintenance response adapter (CR16)
 

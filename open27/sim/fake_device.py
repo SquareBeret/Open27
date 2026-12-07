@@ -74,6 +74,7 @@ class SimRequest:
     params: dict[str, str]
     json: Any = None
     form: dict[str, tuple[str | None, bytes]] = field(default_factory=dict)  # name -> (content type, bytes)
+    query: dict[str, str] = field(default_factory=dict)
 
 
 Handler = Callable[[SimRequest], "tuple[int, Any] | Awaitable[tuple[int, Any]]"]
@@ -263,7 +264,7 @@ class FakeDevice:
         handler, params = self._lookup(request.method, rel)
         if handler is None:
             return self._respond(404, _error("NOT_FOUND", "Unknown endpoint"))
-        rq = SimRequest(request.method, rel, body, content_type, params)
+        rq = SimRequest(request.method, rel, body, content_type, params, query=dict(request.url.params))
         try:
             if content_type.startswith("multipart/"):
                 rq.form = _parse_multipart(body, content_type)
@@ -418,6 +419,9 @@ class FakeDevice:
             {"slot_number": 2, "name": "Sim Two", "selected_cloth": 2, "available_cloths": "1,2", "link_other_original_cloth": ""},
         ]
         self.slot = 1
+        # chat history (CR25): records of every slot, oldest first, as GET /data/user/chat/history returns them
+        self.chat: list[dict[str, Any]] = []
+        self.chat_seq = 0
         self.loading_polls_remaining = 0
         self.fail_next_load = False
         self.model_polls_to_load = 2
@@ -495,6 +499,8 @@ class FakeDevice:
         r("GET", "/data/user/slot", lambda rq: _ok({"slot_number": self.slot, "selected_cloth": self.model_state()["cloth_number"], "version": f"{self.slot}"}))
         r("PUT", "/data/user/slot", self._set_slot)
         r("POST", "/data/user/character/outfit/apply", self._apply_outfit)
+        r("GET", "/data/user/chat/history", self._chat_history)
+        r("DELETE", "/data/user/chat/history/items", self._delete_chat_items)
         r("GET", "/data/user/character/model", self._get_model)
         r("POST", "/data/user/character/model/control", self._model_control)
         # recording
@@ -964,6 +970,41 @@ class FakeDevice:
         return _ok({"success": True})
 
     # character and model
+    def add_chat(self, role: str, content: str, *, slot: int | None = None, content_type: str = "text") -> str:
+        """Add one chat history record (tests); returns its chat_id."""
+        self.chat_seq += 1
+        chat_id = f"chat_{self.chat_seq:06d}"
+        self.chat.append({"chat_id": chat_id, "slot_number": slot or self.slot, "character_id": "char-sim", "group_chat_id": "",
+                          "user_sso_id": "user-sim", "role": role, "content_type": content_type, "content": content,
+                          "turn_id": f"turn_{self.chat_seq:06d}", "seq": 0, "metadata": "",
+                          "created_at": f"2026-12-06T10:{self.chat_seq // 60 % 60:02d}:{self.chat_seq % 60:02d}Z",
+                          "updated_at": ""})
+        return chat_id
+
+    def _chat_history(self, rq: SimRequest) -> tuple[int, Any]:
+        try:
+            slot = int(rq.query.get("slot", ""))
+            limit = int(rq.query.get("limit", "50"))
+        except ValueError:
+            return 400, _error("INVALID_INPUT", "slot is required")
+        if not 1 <= slot <= 5 or not 1 <= limit <= 100:
+            return 400, _error("INVALID_INPUT", "slot 1-5, limit 1-100")
+        records = [c for c in self.chat if c["slot_number"] == slot]
+        end = int(rq.query["cursor"]) if rq.query.get("cursor") else len(records)  # newest first, paging into the past
+        start = max(0, end - limit)
+        return _ok({"items": copy.deepcopy(records[start:end]), "has_more": start > 0, "next_cursor": str(start) if start else ""})
+
+    def _delete_chat_items(self, rq: SimRequest) -> tuple[int, Any]:
+        b = rq.json or {}
+        ids = b.get("chat_ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not isinstance(b.get("slot_number"), int):
+            return 400, _error("INVALID_INPUT", "chat_ids (1-500) and slot_number are required")
+        if self.conversation_state != "Idle":
+            return 409, _error("DEVICE_BUSY", "Device is busy", retryable=True)
+        gone = [c["chat_id"] for c in self.chat if c["chat_id"] in ids and c["slot_number"] == b["slot_number"]]
+        self.chat = [c for c in self.chat if c["chat_id"] not in gone]
+        return 200, {"success": True, "local_success": True, "local_deleted": len(gone), "deleted_chat_ids": gone, "message": ""}
+
     def _set_slot(self, rq: SimRequest) -> tuple[int, Any]:
         slot = (rq.json or {}).get("slot_number")
         if not any(c["slot_number"] == slot for c in self.characters):

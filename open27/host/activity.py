@@ -66,6 +66,12 @@ def describe(event: dict[str, Any]) -> tuple[str, str] | None:
                 return "warning", f"CODIE's local brain isn't ready ({data['reason']}), so the services chosen for {names} aren't being used"
             return "warning", f"CODIE is on its cloud backend, so the services chosen for {names} aren't being used"
         return "info", "CODIE's local backend is back: the services chosen for its jobs are used again"
+    if topic == "history.cleanup":  # CR25: the owner removed messages from CODIE's chat history
+        removed, left = data.get("removed", 0), data.get("not_removed", 0)
+        text = f"Removed {removed} message{'s' if removed != 1 else ''} from CODIE's recent chat history"
+        if left:
+            return "warning", f"{text}; {left} couldn't be removed ({data.get('error') or 'CODIE refused'})"
+        return "info", text
     if topic == "in_charge.changed":
         who_leads = "your app" if data.get("in_charge") == "app" else "CODIE"
         if data.get("reason") == "app_timeout":

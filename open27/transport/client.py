@@ -111,6 +111,23 @@ class DeviceClient:
     async def delete(self, path: str, **kwargs: Any) -> Result:
         return await self.request("DELETE", path, **kwargs)
 
+    # ----- chat history (CR25) ------------------------------------------
+    async def current_slot(self) -> int:
+        """The character slot CODIE is using now."""
+        return int((await self.get("/data/user/slot")).data["slot_number"])
+
+    async def chat_history_page(self, slot: int, *, limit: int = 100, cursor: str | None = None) -> dict[str, Any]:
+        """One page of a slot's chat history, newest turns first page by page (records within a page oldest first):
+        ``{"items": [...], "has_more": bool, "next_cursor": str}``. ``limit`` counts turns (at most 100)."""
+        params: dict[str, Any] = {"slot": slot, "limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        return (await self.get("/data/user/chat/history", params=params)).data or {}
+
+    async def delete_chat_items(self, slot: int, chat_ids: list[str]) -> dict[str, Any]:
+        """Delete chosen chat records of one slot (at most 500). CODIE also updates its running conversation context."""
+        return (await self.delete("/data/user/chat/history/items", json={"chat_ids": list(chat_ids), "slot_number": slot})).payload or {}
+
     async def ping(self, *, correlation_id: str | None = None) -> Result:
         """Unsigned ``GET /auth/ping``: confirms the device's HTTP service is up."""
         return await self.request("GET", "/auth/ping", signed=False, correlation_id=correlation_id)
